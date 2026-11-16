@@ -285,6 +285,13 @@ describe('the operation name', () => {
     expect(operationName('INSERT INTO t VALUES (1)')).toBe('INSERT');
     expect(operationName('upsert into t values (1)')).toBe('UPSERT');
     expect(operationName('(SELECT a FROM t LIMIT 1) UNION SELECT b FROM u')).toBe('SELECT');
+    expect(operationName('WITH x AS (SELECT 1) SELECT * FROM x')).toBe('SELECT');
+    expect(
+      operationName('WITH s AS (SELECT id FROM t) UPDATE t SET n = 1 WHERE id IN (SELECT id FROM s)'),
+    ).toBe('UPDATE');
+    expect(operationName('-- note\nDELETE FROM t WHERE TRUE')).toBe('DELETE');
+    expect(operationName('WITH broken')).toBeUndefined();
+    expect(operationName('frobnicate')).toBeUndefined();
     expect(operationName('EVICT CACHE x')).toBeUndefined();
     expect(operationName('')).toBeUndefined();
   });

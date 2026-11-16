@@ -43,6 +43,13 @@ describe('queryTables', () => {
     ["SELECT TRIM(LEADING 'x' FROM name) FROM robots", 'robots'],
     ['SELECT * FROM -- comment\n robots', 'robots'],
     ["SELECT 'FROM fake' FROM robots", 'robots'],
+    [
+      'UPDATE accounts AS a SET balance = a.balance + d.amount FROM deltas AS d WHERE d.account_id = a.id',
+      'accounts,deltas',
+    ],
+    ['DELETE FROM orders AS o USING customers AS c WHERE c.id = o.customer_id', 'orders,customers'],
+    ['SELECT * FROM a JOIN b USING (id)', 'a,b'],
+    ['WITH s AS (SELECT id FROM src) DELETE FROM t USING s WHERE s.id = t.id', 'src,t,s'],
     ['SELECT 1', ''],
     ['BEGIN', ''],
     [

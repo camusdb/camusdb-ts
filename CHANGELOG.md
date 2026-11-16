@@ -5,6 +5,26 @@ Every notable change to this package is written here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the version
 numbers follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.15.1] — 2026-11-16
+
+### Fixed
+
+- A write after a `WITH` clause went to the query route. The server runs `WITH s AS (…) UPDATE …` as
+  an `UPDATE` (server commit b78d8428), and the query endpoint refuses it with `CADB0407`. The driver
+  now skips a leading `WITH` clause and leading comments before it reads the first keyword. This
+  decides the route, the prepare decision, and the span name. So `query` sends
+  `WITH … UPDATE … RETURNING` to the non-query route, `queryStream` sends it with the autocommit
+  options of a write, and `execute` and the pipeline treat a write after `WITH` as a write.
+- A statement with a `WITH` clause can now be prepared.
+- The span of `WITH … SELECT` has the operation name `SELECT`, not none. The span of a `DELETE … USING`
+  names the tables after `USING` too.
+
+### Added
+
+- The live suite has `WITH`, `UPDATE … FROM`, and `DELETE … USING` cases for REST and gRPC. Set
+  `CAMUS_LIVE_WITH=true` to run them. They need a server with server commits b78d8428 and 3d8247a2.
+- [Writing data](docs/writing-data.md) has a section on `WITH`, `UPDATE … FROM`, and `DELETE … USING`.
+
 ## [0.15.0] — 2026-11-14
 
 ### Added

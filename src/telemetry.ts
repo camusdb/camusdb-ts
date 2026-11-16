@@ -12,6 +12,7 @@ import { CamusEndpointPool } from './endpoint-pool.js';
 import { CamusError } from './errors.js';
 import { CamusPreparedStatementPolicy } from './prepared/policy.js';
 import { querySummary, queryTables, sanitizeQueryText, truncateQueryText } from './query-text.js';
+import { skipLeadingWith } from './sql-syntax.js';
 
 /**
  * Traces and metrics through `@opentelemetry/api`.
@@ -527,10 +528,12 @@ const KNOWN_OPERATIONS = new Set([
 
 /**
  * The operation name of a statement: its first keyword in upper case when that keyword is a known
- * verb, and `undefined` if not. Leading white space and opening parentheses are skipped.
+ * verb, and `undefined` if not. Leading white space, comments, opening parentheses, and a leading
+ * `WITH` clause are skipped: the operation of `WITH s AS (…) SELECT …` is the `SELECT`, because the
+ * clause only names queries.
  */
 export function operationName(sql: string): string | undefined {
-  const match = /^[\s(]*([A-Za-z]+)/.exec(sql);
+  const match = /^[\s(]*([A-Za-z]+)/.exec(skipLeadingWith(sql));
   const keyword = match?.[1]?.toUpperCase();
 
   return keyword !== undefined && KNOWN_OPERATIONS.has(keyword) ? keyword : undefined;

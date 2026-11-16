@@ -267,6 +267,163 @@ function isAsciiTagPart(character: string): boolean {
 }
 
 /**
+ * The statement that a leading `WITH` clause introduces: the text from its first keyword, such as
+ * `SELECT` in `WITH s AS (…) SELECT …` or `UPDATE` in `WITH s AS (…) UPDATE …`. For a statement with
+ * no `WITH` clause, the text from its first token. Leading white space and comments are skipped in
+ * both cases.
+ *
+ * The server parses `WITH` in front of a `SELECT`, an `INSERT`, an `UPSERT`, an `UPDATE`, and a
+ * `DELETE`, and it writes each common table expression out as a derived table. The statement after
+ * the clause is then the statement that the server runs, so the driver sends it to the route of that
+ * statement. The scan reads the clause as
+ * `WITH [RECURSIVE] name [(columns)] AS [[NOT] MATERIALIZED] (query) [, …]`. When the text does not
+ * have that form, the function returns the text from the `WITH` keyword, and the server reports the
+ * syntax error. The .NET driver has the same scan.
+ *
+ * @internal
+ */
+export function skipLeadingWith(sql: string): string {
+  const start = skipTrivia(sql, 0);
+  let i = keywordEnd(sql, start, 'WITH');
+  if (i < 0) return sql.slice(start);
+
+  i = skipTrivia(sql, i);
+  const recursive = keywordEnd(sql, i, 'RECURSIVE');
+  if (recursive >= 0) i = skipTrivia(sql, recursive);
+
+  for (;;) {
+    i = skipName(sql, i);
+    if (i < 0) return sql.slice(start);
+
+    i = skipTrivia(sql, i);
+    if (sql[i] === '(') {
+      i = skipParenthesized(sql, i);
+      if (i < 0) return sql.slice(start);
+
+      i = skipTrivia(sql, i);
+    }
+
+    i = keywordEnd(sql, i, 'AS');
+    if (i < 0) return sql.slice(start);
+
+    i = skipTrivia(sql, i);
+    const not = keywordEnd(sql, i, 'NOT');
+    if (not >= 0) i = skipTrivia(sql, not);
+    const materialized = keywordEnd(sql, i, 'MATERIALIZED');
+    if (materialized >= 0) i = skipTrivia(sql, materialized);
+
+    if (sql[i] !== '(') return sql.slice(start);
+
+    i = skipParenthesized(sql, i);
+    if (i < 0) return sql.slice(start);
+
+    i = skipTrivia(sql, i);
+    if (sql[i] === ',') {
+      i = skipTrivia(sql, i + 1);
+      continue;
+    }
+
+    return sql.slice(i);
+  }
+}
+
+/** The index of the first character at or after `i` that is not white space and not in a comment. */
+function skipTrivia(sql: string, i: number): number {
+  while (i < sql.length) {
+    const c = sql[i]!;
+
+    if (/\s/.test(c)) {
+      i++;
+    } else if (c === '-' && sql[i + 1] === '-') {
+      const end = sql.indexOf('\n', i);
+      i = end < 0 ? sql.length : end + 1;
+    } else if (c === '/' && sql[i + 1] === '*') {
+      const end = sql.indexOf('*/', i + 2);
+      i = end < 0 ? sql.length : end + 2;
+    } else {
+      break;
+    }
+  }
+
+  return i;
+}
+
+/** The index after `keyword` when it starts at `i` as a whole word, ignoring case, and -1 if not. */
+function keywordEnd(sql: string, i: number, keyword: string): number {
+  const end = i + keyword.length;
+
+  if (end > sql.length || sql.slice(i, end).toUpperCase() !== keyword) return -1;
+
+  return end < sql.length && isNameCharacter(sql[end]!) ? -1 : end;
+}
+
+/** The index after a plain name or a name in backticks that starts at `i`, and -1 when no name starts there. */
+function skipName(sql: string, i: number): number {
+  if (i >= sql.length) return -1;
+
+  if (sql[i] === '`') return skipQuoted(sql, i, '`', false);
+
+  if (!isNameCharacter(sql[i]!) || /\p{Nd}/u.test(sql[i]!)) return -1;
+
+  while (i < sql.length && isNameCharacter(sql[i]!)) i++;
+
+  return i;
+}
+
+function isNameCharacter(character: string): boolean {
+  return /[\p{L}\p{Nd}_]/u.test(character);
+}
+
+/**
+ * The index after the `)` that closes the `(` at `open`, and -1 when the text ends first.
+ * Parentheses in literals, delimited identifiers, dollar-quoted text, and comments do not count.
+ */
+function skipParenthesized(sql: string, open: number): number {
+  let depth = 0;
+  let i = open;
+
+  while (i < sql.length) {
+    const c = sql[i]!;
+
+    if (c === "'" || c === '"' || c === '`') {
+      i = skipQuoted(sql, i, c, false);
+      continue;
+    }
+
+    // An `E'...'` string is the one kind in which a backslash escapes the next character.
+    if (
+      (c === 'e' || c === 'E') &&
+      (sql[i + 1] === "'" || sql[i + 1] === '"') &&
+      (i === 0 || !isNameCharacter(sql[i - 1]!))
+    ) {
+      i = skipQuoted(sql, i + 1, sql[i + 1]!, true);
+      continue;
+    }
+
+    if (c === '$' && dollarQuoteLength(sql, i) > 0) {
+      i = skipDollarQuoted(sql, i);
+      continue;
+    }
+
+    if ((c === '-' && sql[i + 1] === '-') || (c === '/' && sql[i + 1] === '*')) {
+      i = skipTrivia(sql, i);
+      continue;
+    }
+
+    if (c === '(') {
+      depth++;
+    } else if (c === ')') {
+      depth--;
+      if (depth === 0) return i + 1;
+    }
+
+    i++;
+  }
+
+  return -1;
+}
+
+/**
  * The index after the quoted run that opens at `index`, or the end of the text when the run never
  * closes. A doubled quote is part of the run. A backslash escapes the next character only when
  * `backslashEscapes` is set, which is for an `E'...'` string: the server reads a backslash in any

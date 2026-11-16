@@ -25,6 +25,8 @@
  *                             column type and GIN indexes
  *   CAMUS_LIVE_INTERVAL       set to true to run the INTERVAL cases, which need a server with the
  *                             interval type (server commit 3449de61)
+ *   CAMUS_LIVE_WITH           set to true to run the WITH, UPDATE … FROM and DELETE … USING cases,
+ *                             which need a server with server commits b78d8428 and 3d8247a2
  *   CAMUS_LIVE_ARRAY_ELEMENT_TYPES
  *                             set to true to run the typed-array cases, which need a server that
  *                             reports an array column's element type in a REST result: without it,
@@ -72,6 +74,7 @@ const RETURNING = process.env.CAMUS_LIVE_RETURNING?.toLowerCase() === 'true';
 const NUMERIC = process.env.CAMUS_LIVE_NUMERIC?.toLowerCase() === 'true';
 const JSONB = process.env.CAMUS_LIVE_JSONB?.toLowerCase() === 'true';
 const INTERVAL = process.env.CAMUS_LIVE_INTERVAL?.toLowerCase() === 'true';
+const WITH_CLAUSE = process.env.CAMUS_LIVE_WITH?.toLowerCase() === 'true';
 const ARRAY_ELEMENT_TYPES = process.env.CAMUS_LIVE_ARRAY_ELEMENT_TYPES?.toLowerCase() === 'true';
 const PIPELINE = process.env.CAMUS_LIVE_PIPELINE?.toLowerCase() === 'true';
 const NODE_STATS = process.env.CAMUS_LIVE_NODE_STATS?.toLowerCase() === 'true';
@@ -2206,3 +2209,113 @@ it('exposes the array column type for a caller that needs it', () => {
 function compareBigInt(left: bigint, right: bigint): number {
   return left < right ? -1 : left > right ? 1 : 0;
 }
+
+describe.runIf(WITH_CLAUSE)('WITH, UPDATE … FROM, and DELETE … USING', () => {
+  for (const [name, options] of [
+    ['REST transport', { protocol: 'rest', endpoint: REST_ENDPOINT }],
+    ['gRPC transport', { protocol: 'grpc', endpoint: GRPC_ENDPOINT }],
+  ] as const) {
+    describe(name, () => {
+      let client: CamusClient;
+      const tables: string[] = [];
+
+      beforeAll(async () => {
+        // The first run of a statement prepares it, so the second run sends the handle.
+        client = new CamusClient({
+          database: DATABASE,
+          timeoutSeconds: 30,
+          autoPrepareMinUsages: 1,
+          ...CREDENTIALS,
+          ...options,
+        });
+        await client.createDatabase(undefined, { ifNotExists: true });
+      });
+
+      afterAll(async () => {
+        for (const table of tables) {
+          await client.executeDdl(`DROP TABLE ${table}`).catch(() => undefined);
+        }
+
+        await client.close();
+      });
+
+      async function seed(): Promise<string> {
+        const table = uniqueName('with_live');
+
+        await client.executeDdl(`CREATE TABLE ${table} (id INT64 PRIMARY KEY, grp INT64, total INT64)`);
+        tables.push(table);
+
+        const { affectedRows } = await client.execute(
+          `INSERT INTO ${table} (id, grp, total) VALUES (1, 1, 10), (2, 1, 20), (3, 2, 30)`,
+        );
+        expect(affectedRows).toBe(3);
+
+        return table;
+      }
+
+      async function totals(table: string): Promise<number[]> {
+        const result = await client.query<{ total: number }>(`SELECT total FROM ${table} ORDER BY id`);
+        return result.rows.map((row) => Number(row.total));
+      }
+
+      it('reads the named query of a SELECT after WITH, also when it is prepared', async () => {
+        const table = await seed();
+        const sql = `WITH big (k, t) AS (SELECT id, total FROM ${table} WHERE total >= @min) SELECT k FROM big ORDER BY k`;
+
+        for (let run = 0; run < 2; run++) {
+          const result = await client.query<{ k: number }>(sql, { min: 20 });
+          expect(result.rows.map((row) => Number(row.k))).toEqual([2, 3]);
+        }
+
+        expect(client.isPrepared(sql)).toBe(true);
+      });
+
+      it('runs a write after WITH as a write', async () => {
+        const table = await seed();
+        const update =
+          `WITH s AS (SELECT id FROM ${table} WHERE grp = 1) ` +
+          `UPDATE ${table} SET total = total + 1 WHERE id IN (SELECT id FROM s)`;
+
+        expect((await client.execute(update)).affectedRows).toBe(2);
+
+        const returned = await client.query<{ id: number; total: number }>(`${update} RETURNING id, total`);
+        expect(returned.affectedRows).toBe(2);
+        expect(
+          returned.rows.map((row) => [Number(row.id), Number(row.total)]).sort((a, b) => a[0]! - b[0]!),
+        ).toEqual([
+          [1, 12],
+          [2, 22],
+        ]);
+
+        await using stream = await client.queryStream<{ id: number; total: number }>(
+          `${update} RETURNING id, total`,
+        );
+        const streamed: number[][] = [];
+        for await (const row of stream) streamed.push([Number(row.id), Number(row.total)]);
+
+        expect(streamed.sort((a, b) => a[0]! - b[0]!)).toEqual([
+          [1, 13],
+          [2, 23],
+        ]);
+        expect(await totals(table)).toEqual([13, 23, 30]);
+      });
+
+      it('reads another relation in UPDATE … FROM and DELETE … USING', async () => {
+        const table = await seed();
+
+        const updated = await client.query<{ id: number }>(
+          `UPDATE ${table} AS t SET total = t.total + d.amount ` +
+            'FROM (SELECT 1 AS k, 5 AS amount UNION ALL SELECT 3, 7) AS d WHERE d.k = t.id RETURNING t.id',
+        );
+        expect(updated.rows.map((row) => Number(row.id)).sort()).toEqual([1, 3]);
+        expect(await totals(table)).toEqual([15, 20, 37]);
+
+        const deleted = await client.execute(
+          `WITH gone AS (SELECT 2 AS k) DELETE FROM ${table} AS t USING gone WHERE gone.k = t.id`,
+        );
+        expect(deleted.affectedRows).toBe(1);
+        expect(await totals(table)).toEqual([15, 37]);
+      });
+    });
+  }
+});

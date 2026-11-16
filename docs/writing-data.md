@@ -1,6 +1,6 @@
 # Writing data
 
-`INSERT`, `UPDATE`, `DELETE`, `RETURNING`, and `UPSERT`.
+`INSERT`, `UPDATE`, `DELETE`, `RETURNING`, `UPSERT`, and writes that read other relations.
 
 ## `execute`
 
@@ -32,12 +32,15 @@ const result = await client.query<{ id: string; name: string }>(
   { name: 'R2-D2' },
 );
 
-result.rows;         // one row for each inserted row, in insert order
+result.rows; // one row for each inserted row, in insert order
 result.affectedRows; // the number of inserted rows
 
-const updated = await client.query('UPDATE robots SET year = year + 1 WHERE year < @year RETURNING id, year', {
-  year: 1980,
-});
+const updated = await client.query(
+  'UPDATE robots SET year = year + 1 WHERE year < @year RETURNING id, year',
+  {
+    year: 1980,
+  },
+);
 const deleted = await client.query('DELETE FROM robots WHERE year > 2000 LIMIT 10 RETURNING id');
 ```
 
@@ -73,3 +76,31 @@ await client.execute('UPSERT INTO counters (k, n) VALUES (@k, @n)', { k: 'misses
 - When two transactions write the same new key, one fails with the retryable `CADB0502` or `CADB0504`.
 - A duplicate on a different unique index fails with the duplicate-key error. It is not retryable.
 - `insert` has no upsert form. Use SQL.
+
+## `WITH`, `UPDATE … FROM`, and `DELETE … USING`
+
+A `WITH` clause names queries that the statement after it reads as tables. It can go in front of a `SELECT`, an `INSERT`, an `UPSERT`, an `UPDATE`, or a `DELETE` (server 2026-11-14 or later). `UPDATE … FROM` and `DELETE … USING` read other relations to find the rows and the new values.
+
+```ts
+const settled = await client.query<{ id: string; balance: number }>(
+  `WITH totals AS (SELECT account_id, SUM(amount) AS total FROM deltas GROUP BY account_id)
+   UPDATE accounts AS a SET balance = a.balance + t.total
+     FROM totals AS t
+    WHERE t.account_id = a.id
+   RETURNING a.id, a.balance`,
+);
+
+await client.execute(
+  'WITH gone AS (SELECT id FROM robots WHERE year < 1970) DELETE FROM robots AS r USING gone WHERE gone.id = r.id',
+);
+```
+
+- The driver reads the statement after the `WITH` clause to choose the route. A write after `WITH` goes to the same route as the same write without `WITH`. For example, `query` sends a write with `RETURNING` to the non-query route.
+- Leading comments are skipped too.
+- A statement with a `WITH` clause can be prepared.
+- An `UPDATE … FROM` fails with `CADB0400` when one target row matches two or more rows of the list. Make one row for each target row first, for example with `GROUP BY`.
+- `RETURNING` reads the target row only. `LIMIT` is not allowed in these forms.
+- `WITH RECURSIVE` is not supported (`CADB0533`).
+- `using` is a reserved word. Put a column or a table with that name in backticks.
+
+Full rules: `docs/common-table-expressions.md` and `docs/update-from-delete-using.md` in the server repository.

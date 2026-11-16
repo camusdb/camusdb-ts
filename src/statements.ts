@@ -7,7 +7,7 @@
 
 import { CamusError } from './errors.js';
 import { CamusErrorCode } from './error-codes.js';
-import { hasReturningKeyword, isPlainIdentifier } from './sql-syntax.js';
+import { hasReturningKeyword, isPlainIdentifier, skipLeadingWith } from './sql-syntax.js';
 import type { Parameters } from './values/encode.js';
 
 /**
@@ -199,9 +199,13 @@ export function runsInOwnTransaction(sql: string): boolean {
  * The keywords of a prefix may be separated by any run of whitespace, including a line break, as
  * they may be in SQL: `COMMENT  ON\nSEQUENCE` is the same statement as `COMMENT ON SEQUENCE`, and
  * a strict match would send it to a route that refuses it.
+ *
+ * Leading comments and a leading `WITH` clause are skipped first, so `WITH s AS (…) UPDATE …` is an
+ * `UPDATE`: it goes to the non-query route, as the server runs it, and it can be prepared. The server
+ * writes the clause out at parse time, so the prepared statement is the one after it.
  */
 function startsWithAny(sql: string, prefixes: readonly string[]): boolean {
-  const trimmed = sql.trimStart();
+  const trimmed = skipLeadingWith(sql);
 
   for (const prefix of prefixes) {
     if (startsWithKeywords(trimmed, prefix)) return true;

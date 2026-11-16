@@ -5,7 +5,7 @@
  * file that was distributed with this source code.
  */
 
-import { dollarQuoteLength, skipDollarQuoted, skipQuoted } from './sql-syntax.js';
+import { dollarQuoteLength, skipDollarQuoted, skipLeadingWith, skipQuoted } from './sql-syntax.js';
 
 /**
  * Reads a SQL text for the driver's spans: the tables it names, for `db.collection.name` and
@@ -14,9 +14,9 @@ import { dollarQuoteLength, skipDollarQuoted, skipQuoted } from './sql-syntax.js
  *
  * This is a scan of tokens, not a parse. It knows string, number and bytes literals, dollar-quoted
  * text (`$$ … $$`, a literal), backtick identifiers, `@` parameters and comments, and it takes a
- * table from the name that follows `FROM`, `JOIN`, `INTO`, `UPDATE` or `TABLE`. A comma join names
- * only its first table, and a common table expression is named as a table. Literal values never reach a summary, because a table name is
- * never a literal. The .NET driver has the same scan, so both drivers name a span the same way.
+ * table from the name that follows `FROM`, `JOIN`, `INTO`, `UPDATE` or `TABLE`, and after the `USING`
+ * of a `DELETE`. A comma join names only its first table, and a common table expression is named as a
+ * table. Literal values never reach a summary, because a table name is never a literal. The .NET driver has the same scan, so both drivers name a span the same way.
  *
  * @internal
  */
@@ -87,6 +87,10 @@ export function queryTables(sql: string): string[] {
   const fromIsArgument: boolean[] = [];
   let expectTable = false;
 
+  // DELETE FROM t USING u: the list after USING names tables. In other statements USING starts a join
+  // column list or an index method, so it names no table there.
+  const usingNamesTables = /^DELETE/i.test(skipLeadingWith(sql));
+
   for (let index = 0; index < tokens.length; index++) {
     const token = tokens[index]!;
 
@@ -131,7 +135,7 @@ export function queryTables(sql: string): string[] {
       }
     }
 
-    if (keyword !== undefined && TABLE_KEYWORDS.has(keyword)) {
+    if (keyword !== undefined && (TABLE_KEYWORDS.has(keyword) || (usingNamesTables && keyword === 'USING'))) {
       const insideArgument = fromIsArgument.length > 0 && fromIsArgument[fromIsArgument.length - 1]!;
       expectTable = !(insideArgument && keyword === 'FROM');
     } else if (index === 0 && keyword === 'TRUNCATE') {

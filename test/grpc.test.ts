@@ -146,7 +146,7 @@ describe('the value codec', () => {
         cachedAtHlc: { l: '17', c: 3 },
         ageMs: '120',
       }),
-    ).toMatchObject({ isHit: true, name: 'robots', ageMs: 120, cachedAtHlc: { l: 17n, c: 3 } });
+    ).toMatchObject({ isHit: true, name: 'robots', ageMs: 120, cachedAtHlc: { n: 0, l: 17n, c: 3 } });
 
     expect(decodeCacheMetadata(undefined)).toBeUndefined();
 

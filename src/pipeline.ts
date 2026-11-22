@@ -358,7 +358,7 @@ export class CamusPipeline {
         }
       });
 
-      if (commit && result.committed) transaction.markCommittedByPipeline();
+      if (commit && result.committed) transaction.markCommittedByPipeline(result.commitTimestamp);
 
       const first = firstPipelineFailure(result);
 

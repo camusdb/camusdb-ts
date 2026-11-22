@@ -13,6 +13,7 @@ import { CamusProtocol } from '../../config.js';
 import { CamusError } from '../../errors.js';
 import { CamusErrorCode } from '../../error-codes.js';
 import type { CamusEndpointPool } from '../../endpoint-pool.js';
+import type { CamusHlcTimestamp } from '../../hlc.js';
 import type { CamusNodeStats } from '../../node-stats.js';
 import { nodeStatsFromWire } from '../../node-stats.js';
 import type { CamusTransactionOptions } from '../../options.js';
@@ -48,6 +49,7 @@ import { runSequentialPipeline } from '../sequential-pipeline.js';
 import { announcedFrameVersion, FRAME_ACCEPT_HEADER, FRAME_HEADER, FRAME_VERSION } from './batch-frames.js';
 import type {
   BatchCausalToken,
+  BatchCommitResult,
   BatchNonQueryResult,
   BatchQueryResult,
   BatchStream,
@@ -187,7 +189,7 @@ export class GrpcTransport implements CamusTransport, CamusLoginClient {
     streamSlot: number | undefined,
     timeoutSeconds: number,
     signal?: AbortSignal,
-  ): Promise<void> {
+  ): Promise<CamusHlcTimestamp | undefined> {
     await this.auth.getToken(signal);
 
     const batcher = await this.batcherFor(endpoint);
@@ -195,13 +197,15 @@ export class GrpcTransport implements CamusTransport, CamusLoginClient {
 
     const request: GrpcSqlRequest = { database, txnHandle: this.buildHandle(txnIdPT, txnIdCounter) };
 
-    await this.withDeadline(timeoutSeconds, signal, async (callSignal) => {
+    return this.withDeadline(timeoutSeconds, signal, async (callSignal) => {
       if (commit) {
-        this.observeToken(await batcher.enqueueCommit(request, slot, callSignal));
-        return;
+        const reply = await batcher.enqueueCommit(request, slot, callSignal);
+        this.observeToken(reply.token);
+        return reply.commitTimestamp;
       }
 
       await batcher.enqueueRollback(request, slot, callSignal);
+      return undefined;
     });
   }
 
@@ -502,20 +506,31 @@ export class GrpcTransport implements CamusTransport, CamusLoginClient {
     });
 
     let committed = false;
+    let commitTimestamp: CamusHlcTimestamp | undefined;
     let commitFailure: Error | undefined;
 
     if (request.commit) {
       const commit = settled[next]!;
 
       if (commit.status === 'fulfilled') {
-        this.observeToken(commit.value as BatchCausalToken);
+        const reply = commit.value as BatchCommitResult;
+        this.observeToken(reply.token);
         committed = true;
+        commitTimestamp = reply.commitTimestamp;
       } else {
         commitFailure = toError(commit.reason);
       }
     }
 
-    return { started, startFailure, statements: outcomes, committed, commitFailure, exchanges: 1 };
+    return {
+      started,
+      startFailure,
+      statements: outcomes,
+      committed,
+      commitTimestamp,
+      commitFailure,
+      exchanges: 1,
+    };
   }
 
   // ─── Prepared statements ──────────────────────────────────────────────────

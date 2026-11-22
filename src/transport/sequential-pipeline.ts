@@ -122,7 +122,7 @@ export async function runSequentialPipeline(
   }
 
   try {
-    await transport.finalizeTransaction(
+    const commitTimestamp = await transport.finalizeTransaction(
       true,
       request.endpoint,
       request.database,
@@ -133,7 +133,7 @@ export async function runSequentialPipeline(
       request.signal,
     );
 
-    return { started, statements: outcomes, committed: true, exchanges: exchanges + 1 };
+    return { started, statements: outcomes, committed: true, commitTimestamp, exchanges: exchanges + 1 };
   } catch (error) {
     if (isCancelled(request)) throw error;
 

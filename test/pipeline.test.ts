@@ -22,6 +22,7 @@ import type { GrpcTransport } from '../src/transport/grpc/grpc-transport.js';
 import type {
   GrpcBatchExecuteRequest,
   GrpcBatchExecuteResponse,
+  GrpcCommitReply,
   GrpcRoutingAdviceMessage,
   GrpcTxnHandle,
 } from '../src/transport/grpc/messages.js';
@@ -88,6 +89,10 @@ class PipelineServer {
   /** The routing advice a query reply carries, when the request asked for it. */
   advice: GrpcRoutingAdviceMessage | undefined;
 
+  /** The commit timestamp fields a commit reply carries. Unset, the reply has none, as from an older server. */
+  commitTimestamp:
+    Pick<GrpcCommitReply, 'commitTimestampN' | 'commitTimestampL' | 'commitTimestampC'> | undefined;
+
   readonly answer = (request: GrpcBatchExecuteRequest, stream: FakeStream): void => {
     if (request.kind === Kind.Frame) {
       for (const item of request.items ?? []) this.answer(item, stream);
@@ -126,7 +131,7 @@ class PipelineServer {
         stream.reply({
           requestId,
           payload: 'commitReply',
-          commitReply: { causalTokenL: '5', causalTokenC: '6', causalTokenN: 1 },
+          commitReply: { causalTokenL: '5', causalTokenC: '6', causalTokenN: 1, ...this.commitTimestamp },
         });
         return;
 
@@ -287,7 +292,7 @@ describe('GrpcBatcher pipelines', () => {
     expect(frame.items!.slice(1).map((item) => item.txnStartRef)).toEqual([startId, startId, startId]);
 
     expect((results[0] as GrpcTxnHandle).txnIdPt).toBe('1001');
-    expect(results[3]).toEqual({ n: 1, l: 5n, c: 6n });
+    expect(results[3]).toEqual({ token: { n: 1, l: 5n, c: 6n }, commitTimestamp: undefined });
 
     await subject.dispose();
   });
@@ -901,5 +906,172 @@ describe('CamusPipeline over REST', () => {
     expect(result.rows).toEqual([{ id: 11 }]);
     expect(result.affectedRows).toBe(1);
     expect(http.requestsTo('execute-sql-non-query')[0]!.body).not.toHaveProperty('discardReturningRows');
+  });
+});
+
+// ─── The commit timestamp ───────────────────────────────────────────────────
+
+describe('the commit timestamp over gRPC', () => {
+  it('is set by a commit, from the reply of the server', async () => {
+    const server = new PipelineServer();
+    server.commitTimestamp = {
+      commitTimestampN: 2,
+      commitTimestampL: '1795124033385',
+      commitTimestampC: '7',
+    };
+    const { client } = grpcClient(server);
+
+    const txn = await client.beginTransaction();
+    await client.execute('UPDATE accounts SET balance = 1', undefined, { transaction: txn });
+
+    expect(txn.commitTimestamp).toBeUndefined();
+
+    await txn.commit();
+
+    expect(txn.commitTimestamp).toEqual({ n: 2, l: 1795124033385n, c: 7 });
+  });
+
+  it('is set by a pipeline commit', async () => {
+    const server = new PipelineServer();
+    server.commitTimestamp = { commitTimestampN: 1, commitTimestampL: '900', commitTimestampC: '3' };
+    const { client } = grpcClient(server);
+
+    const txn = await client.beginTransaction({ deferBegin: true });
+    const pipeline = txn.pipeline();
+
+    pipeline.execute('UPDATE accounts SET balance = 1').catch(() => undefined);
+    await pipeline.commit();
+
+    expect(txn.isCommittedByPipeline).toBe(true);
+    expect(txn.commitTimestamp).toEqual({ n: 1, l: 900n, c: 3 });
+  });
+
+  it('stays unset for a transaction that wrote nothing, and for an older server', async () => {
+    const server = new PipelineServer();
+    server.commitTimestamp = { commitTimestampN: 0, commitTimestampL: '0', commitTimestampC: '0' };
+    const { client } = grpcClient(server);
+
+    const empty = await client.beginTransaction();
+    await empty.commit();
+
+    expect(empty.isFinalized).toBe(true);
+    expect(empty.commitTimestamp).toBeUndefined();
+
+    server.commitTimestamp = undefined;
+
+    const older = await client.beginTransaction();
+    await older.commit();
+
+    expect(older.commitTimestamp).toBeUndefined();
+  });
+
+  it('stays unset after a rollback and after a failed pipeline commit', async () => {
+    const server = new PipelineServer();
+    server.commitTimestamp = { commitTimestampN: 1, commitTimestampL: '900', commitTimestampC: '3' };
+    const { client } = grpcClient(server);
+
+    const rolledBack = await client.beginTransaction();
+    await rolledBack.rollback();
+
+    expect(rolledBack.commitTimestamp).toBeUndefined();
+
+    const failed = await client.beginTransaction({ deferBegin: true });
+    const pipeline = failed.pipeline();
+
+    pipeline.execute('UPDATE BAD SET x = 1').catch(() => undefined);
+
+    await expect(pipeline.commit()).rejects.toMatchObject({ code: 'CADB0502' });
+    expect(failed.commitTimestamp).toBeUndefined();
+  });
+
+  it('reads the counter as an unsigned 32-bit value', async () => {
+    const server = new PipelineServer();
+    server.commitTimestamp = { commitTimestampN: 1, commitTimestampL: '900', commitTimestampC: '4294967295' };
+    const { client } = grpcClient(server);
+
+    const txn = await client.beginTransaction();
+    await txn.commit();
+
+    expect(txn.commitTimestamp?.c).toBe(4294967295);
+  });
+});
+
+describe('the commit timestamp over REST', () => {
+  it('is read from the commit answer', async () => {
+    restRoutes();
+    http.json('commit-transaction', { status: 'ok', commitTimestamp: { n: 2, l: 1795124033385, c: 7 } });
+
+    const txn = await restClient().beginTransaction();
+    await txn.commit();
+
+    expect(txn.commitTimestamp).toEqual({ n: 2, l: 1795124033385n, c: 7 });
+  });
+
+  it('is set by a pipeline commit', async () => {
+    restRoutes();
+    http.json('commit-transaction', { status: 'ok', commitTimestamp: { n: 1, l: 900, c: 3 } });
+
+    const txn = await restClient().beginTransaction({ deferBegin: true });
+    const pipeline = txn.pipeline();
+
+    pipeline.execute('UPDATE t SET n = 1').catch(() => undefined);
+    await pipeline.commit();
+
+    expect(txn.commitTimestamp).toEqual({ n: 1, l: 900n, c: 3 });
+  });
+
+  it('stays unset for null, for an all-zero value, for an older server, and after a rollback', async () => {
+    const client = restClient();
+
+    for (const answer of [
+      { status: 'ok', commitTimestamp: null },
+      { status: 'ok', commitTimestamp: { n: 0, l: 0, c: 0 } },
+      { status: 'ok' },
+    ]) {
+      restRoutes();
+      http.json('commit-transaction', answer);
+
+      const txn = await client.beginTransaction();
+      await txn.commit();
+
+      expect(txn.isFinalized).toBe(true);
+      expect(txn.commitTimestamp).toBeUndefined();
+    }
+
+    restRoutes();
+    http.json('rollback-transaction', { status: 'ok', commitTimestamp: { n: 1, l: 900, c: 3 } });
+
+    const rolledBack = await client.beginTransaction();
+    await rolledBack.rollback();
+
+    expect(rolledBack.commitTimestamp).toBeUndefined();
+  });
+
+  it('reports the commit that landed after a CADB0509 retry', async () => {
+    restRoutes();
+    http.on('commit-transaction', (_request, response, callNumber) => {
+      if (callNumber < 2) {
+        respondJson(response, 500, { status: 'failed', code: 'CADB0509', message: 'unresolved' });
+        return;
+      }
+
+      respondJson(response, 200, { status: 'ok', commitTimestamp: { n: 3, l: 1200, c: 1 } });
+    });
+
+    const txn = await restClient().beginTransaction();
+    await txn.commit();
+
+    expect(http.callCount('commit-transaction')).toBe(2);
+    expect(txn.commitTimestamp).toEqual({ n: 3, l: 1200n, c: 1 });
+  });
+
+  it('stays unset after a failed commit', async () => {
+    restRoutes();
+    http.json('commit-transaction', { status: 'error', code: 'CADB0502', message: 'conflict' }, 409);
+
+    const txn = await restClient().beginTransaction();
+
+    await expect(txn.commit()).rejects.toMatchObject({ code: 'CADB0502' });
+    expect(txn.commitTimestamp).toBeUndefined();
   });
 });

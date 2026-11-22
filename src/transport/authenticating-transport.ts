@@ -10,6 +10,7 @@ import type { CamusProtocol } from '../config.js';
 import type { CamusNodeStats } from '../node-stats.js';
 import { CamusError } from '../errors.js';
 import { CamusErrorCode } from '../error-codes.js';
+import type { CamusHlcTimestamp } from '../hlc.js';
 import type { CamusTransactionOptions } from '../options.js';
 import type { CamusRowSource } from '../row-source.js';
 import { CamusRetryKind, recordRetry } from '../telemetry.js';
@@ -82,7 +83,7 @@ export class AuthenticatingTransport implements CamusTransport {
     streamSlot: number | undefined,
     timeoutSeconds: number,
     signal?: AbortSignal,
-  ): Promise<void> {
+  ): Promise<CamusHlcTimestamp | undefined> {
     return this.run(() =>
       this.inner.finalizeTransaction(
         commit,

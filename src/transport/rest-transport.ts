@@ -14,7 +14,7 @@ import { CamusProtocol } from '../config.js';
 import type { CamusEndpointPool } from '../endpoint-pool.js';
 import { CamusError } from '../errors.js';
 import { CamusErrorCode } from '../error-codes.js';
-import type { CamusHlcTimestamp } from '../hlc.js';
+import { hlcFromParts, type CamusHlcTimestamp } from '../hlc.js';
 import { asBigInt, asNumber, parseLossless } from '../json.js';
 import type { CamusNodeStats } from '../node-stats.js';
 import { nodeStatsFromWire } from '../node-stats.js';
@@ -56,6 +56,12 @@ interface StatusEnvelope {
   status?: string;
   code?: string;
   message?: string;
+}
+
+/** The answer of `/commit-transaction` and `/rollback-transaction`. Only a commit answer carries
+ * `commitTimestamp`. */
+interface CommitTransactionResponseBody extends StatusEnvelope {
+  commitTimestamp?: unknown;
 }
 
 interface NonQueryResponseBody extends StatusEnvelope {
@@ -146,11 +152,11 @@ export class RestTransport implements CamusTransport {
     _streamSlot: number | undefined,
     timeoutSeconds: number,
     signal?: AbortSignal,
-  ): Promise<void> {
+  ): Promise<CamusHlcTimestamp | undefined> {
     // REST does not pin a transaction to a stream, so the slot means nothing here.
     const path = commit ? 'commit-transaction' : 'rollback-transaction';
 
-    const body = await this.post<StatusEnvelope>(
+    const body = await this.post<CommitTransactionResponseBody>(
       endpoint,
       [path],
       { databaseName: database, txnIdPT, txnIdCounter },
@@ -161,6 +167,8 @@ export class RestTransport implements CamusTransport {
     if (body.status !== 'ok') {
       throw envelopeError(body, CamusErrorCode.Generic, commit ? 'Commit failed' : 'Rollback failed');
     }
+
+    return commit ? commitTimestampFromJson(body.commitTimestamp) : undefined;
   }
 
   // ─── Statements ───────────────────────────────────────────────────────────
@@ -734,7 +742,8 @@ function cacheMetadataFromJson(body: Record<string, unknown>): CamusCacheMetadat
 
   if (typeof hlc === 'object' && hlc !== null) {
     const record = hlc as Record<string, unknown>;
-    cachedAtHlc = { l: asBigInt(record.l), c: asNumber(record.c) };
+    // The server does not send `n` for the cache report today. Read it when it is present.
+    cachedAtHlc = { n: asNumber(record.n), l: asBigInt(record.l), c: asNumber(record.c) };
   }
 
   return makeCacheMetadata({
@@ -744,6 +753,18 @@ function cacheMetadataFromJson(body: Record<string, unknown>): CamusCacheMetadat
     cachedAtHlc,
     ageMs: body.ageMs === undefined || body.ageMs === null ? undefined : asNumber(body.ageMs),
   });
+}
+
+/**
+ * The commit timestamp of a REST commit answer. The server sends null when the transaction wrote
+ * nothing, and a server before 0.18.4 does not send the field. An all-zero object means the same.
+ */
+function commitTimestampFromJson(value: unknown): CamusHlcTimestamp | undefined {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return undefined;
+
+  const record = value as Record<string, unknown>;
+
+  return hlcFromParts(asNumber(record.n), asBigInt(record.l), asBigInt(record.c));
 }
 
 function readString(value: unknown): string | undefined {

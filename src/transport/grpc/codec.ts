@@ -250,7 +250,8 @@ export function decodeCacheMetadata(
     rawStatus: metadata.status.length > 0 ? metadata.status : undefined,
     bypassReason: metadata.bypassReason.length > 0 ? metadata.bypassReason : undefined,
     name: metadata.name.length > 0 ? metadata.name : undefined,
-    cachedAtHlc: hlc ? { l: fromWire(hlc.l), c: hlc.c } : undefined,
+    // The cache report carries no node id, so `n` is zero.
+    cachedAtHlc: hlc ? { n: 0, l: fromWire(hlc.l), c: hlc.c } : undefined,
     ageMs:
       metadata.ageMs === null || metadata.ageMs === undefined ? undefined : Number(fromWire(metadata.ageMs)),
   });

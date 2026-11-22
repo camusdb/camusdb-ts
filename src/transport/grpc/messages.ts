@@ -197,6 +197,12 @@ export interface GrpcCommitReply {
   causalTokenL: Int64Wire;
   causalTokenC: Int64Wire;
   causalTokenN: number;
+
+  /** The commit timestamp of the transaction. All three are zero when the transaction wrote nothing.
+   * A server before 0.18.4 does not send them, so they read as zero too. */
+  commitTimestampN?: number;
+  commitTimestampL?: Int64Wire;
+  commitTimestampC?: Int64Wire;
 }
 
 export interface GrpcPrepareReply {

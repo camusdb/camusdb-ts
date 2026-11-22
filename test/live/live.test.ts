@@ -27,6 +27,9 @@
  *                             interval type (server commit 3449de61)
  *   CAMUS_LIVE_WITH           set to true to run the WITH, UPDATE … FROM and DELETE … USING cases,
  *                             which need a server with server commits b78d8428 and 3d8247a2
+ *   CAMUS_LIVE_COMMIT_TIMESTAMP
+ *                             set to true to run the commit timestamp cases, which need a server that
+ *                             reports the commit timestamp (CamusDB server 0.18.4, commit 63ecdb03)
  *   CAMUS_LIVE_ARRAY_ELEMENT_TYPES
  *                             set to true to run the typed-array cases, which need a server that
  *                             reports an array column's element type in a REST result: without it,
@@ -59,11 +62,13 @@ import {
   camus,
   cacheHint,
   ColumnType,
+  compareHlc,
   createSequenceStatement,
   dropSequenceStatement,
   nextValueExpression,
   setColumnStorageStatement,
 } from '../../src/index.js';
+import type { CamusHlcTimestamp } from '../../src/index.js';
 
 const REST_ENDPOINT = process.env.CAMUS_LIVE_ENDPOINT ?? 'http://localhost:5095';
 const GRPC_ENDPOINT = process.env.CAMUS_LIVE_GRPC_ENDPOINT ?? 'http://localhost:5096';
@@ -75,6 +80,7 @@ const NUMERIC = process.env.CAMUS_LIVE_NUMERIC?.toLowerCase() === 'true';
 const JSONB = process.env.CAMUS_LIVE_JSONB?.toLowerCase() === 'true';
 const INTERVAL = process.env.CAMUS_LIVE_INTERVAL?.toLowerCase() === 'true';
 const WITH_CLAUSE = process.env.CAMUS_LIVE_WITH?.toLowerCase() === 'true';
+const COMMIT_TIMESTAMP = process.env.CAMUS_LIVE_COMMIT_TIMESTAMP?.toLowerCase() === 'true';
 const ARRAY_ELEMENT_TYPES = process.env.CAMUS_LIVE_ARRAY_ELEMENT_TYPES?.toLowerCase() === 'true';
 const PIPELINE = process.env.CAMUS_LIVE_PIPELINE?.toLowerCase() === 'true';
 const NODE_STATS = process.env.CAMUS_LIVE_NODE_STATS?.toLowerCase() === 'true';
@@ -2315,6 +2321,120 @@ describe.runIf(WITH_CLAUSE)('WITH, UPDATE … FROM, and DELETE … USING', () =>
         );
         expect(deleted.affectedRows).toBe(1);
         expect(await totals(table)).toEqual([15, 37]);
+      });
+    });
+  }
+});
+
+describe.runIf(COMMIT_TIMESTAMP)('the commit timestamp', () => {
+  for (const [name, options] of [
+    ['REST transport', { protocol: 'rest', endpoint: REST_ENDPOINT }],
+    ['gRPC transport', { protocol: 'grpc', endpoint: GRPC_ENDPOINT }],
+  ] as const) {
+    describe(name, () => {
+      let client: CamusClient;
+      const tables: string[] = [];
+
+      /** A table with one row whose `n` is zero. */
+      async function seed(): Promise<{ table: string; id: string }> {
+        const table = uniqueName('commit_ts');
+        const id = CamusObjectId.generateAsString();
+
+        await client.executeDdl(`CREATE TABLE ${table} (id OID PRIMARY KEY NOT NULL, n INT64 NOT NULL)`);
+        tables.push(table);
+
+        await client.execute(`INSERT INTO ${table} (id, n) VALUES (@id, 0)`, { id: camus.id(id) });
+
+        return { table, id };
+      }
+
+      async function commitUpdate(table: string, id: string, n: number): Promise<CamusHlcTimestamp> {
+        const txn = await client.beginTransaction();
+        const { affectedRows } = await client.execute(
+          `UPDATE ${table} SET n = @n WHERE id = @id`,
+          { n, id: camus.id(id) },
+          { transaction: txn },
+        );
+
+        expect(affectedRows).toBe(1);
+        expect(txn.commitTimestamp).toBeUndefined();
+
+        await txn.commit();
+
+        expect(txn.commitTimestamp).toBeDefined();
+        return txn.commitTimestamp!;
+      }
+
+      beforeAll(async () => {
+        client = new CamusClient({ database: DATABASE, timeoutSeconds: 30, ...CREDENTIALS, ...options });
+        await client.createDatabase(undefined, { ifNotExists: true });
+      });
+
+      afterAll(async () => {
+        for (const table of tables) {
+          await client.executeDdl(`DROP TABLE ${table}`).catch(() => undefined);
+        }
+
+        await client.close();
+      });
+
+      it('reports increasing values for commits of one row', async () => {
+        const { table, id } = await seed();
+
+        const first = await commitUpdate(table, id, 1);
+        const second = await commitUpdate(table, id, 2);
+        const third = await commitUpdate(table, id, 3);
+
+        expect(first.l).toBeGreaterThan(0n);
+        expect(compareHlc(first, second)).toBeLessThan(0);
+        expect(compareHlc(second, third)).toBeLessThan(0);
+      });
+
+      it('reports no value for a read-only commit, an empty commit, and a rollback', async () => {
+        const { table, id } = await seed();
+
+        const readOnly = await client.beginTransaction();
+        const read = await client.query(
+          `SELECT n FROM ${table} WHERE id = @id`,
+          { id: camus.id(id) },
+          {
+            transaction: readOnly,
+          },
+        );
+
+        expect(read.rowCount).toBe(1);
+        await readOnly.commit();
+        expect(readOnly.commitTimestamp).toBeUndefined();
+
+        const empty = await client.beginTransaction();
+        await empty.commit();
+        expect(empty.commitTimestamp).toBeUndefined();
+
+        const rolledBack = await client.beginTransaction();
+        await client.execute(
+          `UPDATE ${table} SET n = 9 WHERE id = @id`,
+          { id: camus.id(id) },
+          {
+            transaction: rolledBack,
+          },
+        );
+        await rolledBack.rollback();
+        expect(rolledBack.commitTimestamp).toBeUndefined();
+      });
+
+      it('reports the value of a pipeline commit', async () => {
+        const { table, id } = await seed();
+        const before = await commitUpdate(table, id, 1);
+
+        const txn = await client.beginTransaction({ deferBegin: true });
+        const pipeline = txn.pipeline();
+        const updated = pipeline.execute(`UPDATE ${table} SET n = 2 WHERE id = @id`, { id: camus.id(id) });
+
+        await pipeline.commit();
+
+        expect((await updated).affectedRows).toBe(1);
+        expect(txn.commitTimestamp).toBeDefined();
+        expect(compareHlc(before, txn.commitTimestamp!)).toBeLessThan(0);
       });
     });
   }

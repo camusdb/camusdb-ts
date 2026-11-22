@@ -107,3 +107,51 @@ console.log(pipeline.exchanges); // 2 round trips over gRPC
 - **Routing.** With [learned routing](learned-routing.md) on, the driver learns routes from pipeline replies too.
 - **Not allowed.** DDL and `TRUNCATE` throw a `CamusError` when you add them. The pipeline stays usable.
 - **`CALL`.** A pipeline accepts `CALL` through `query`, `execute`, and `call`.
+
+## Commit timestamp
+
+After a successful commit, `txn.commitTimestamp` holds the commit timestamp of the transaction. This is the hybrid logical clock (HLC) timestamp that the server gives to every write of the transaction. A `CamusHlcTimestamp` has a wall-clock time `l` (a `bigint`, in milliseconds), a counter `c` and a node id `n`.
+
+```ts
+import { compareHlc, formatHlc } from 'camusdb';
+
+const txn = await client.beginTransaction();
+// ... writes ...
+await txn.commit();
+
+const committedAt = txn.commitTimestamp; // for example { n: 2, l: 1795124033385n, c: 7 }
+console.log(committedAt && formatHlc(committedAt)); // HLC(2:1795124033385:7)
+```
+
+A pipeline commit (`pipeline.commit()`) sets it too. `client.transaction` commits after your function returns. So keep the `txn` argument, and read the value after `client.transaction` resolves. On a retry, your function gets a new transaction, so keep the last one:
+
+```ts
+let last: CamusTransaction | undefined;
+
+await client.transaction(async (txn) => {
+  last = txn;
+  await client.execute('UPDATE accounts SET balance = 0 WHERE id = @id', { id }, { transaction: txn });
+});
+
+const committedAt = last?.commitTimestamp;
+```
+
+The value is `undefined` in these cases:
+
+- Before the commit, and after a rollback or a failed commit.
+- The transaction wrote nothing, for example a read-only transaction.
+- The server is older than CamusDB 0.18.4.
+
+Autocommit statements do not report it. A commit that the driver retries after `CADB0509` reports the value of the commit that landed.
+
+`compareHlc(a, b)` compares by `l`, then `c`, then `n`, as the server does. It fits `Array.prototype.sort`. These rules say which commits are in that order:
+
+- **Two transactions that write the same row:** always in commit-timestamp order, on every node.
+- **A transaction that reads a value and then commits:** above the commit of that value for an optimistic transaction (`CamusLocking.Optimistic`), and for a read of a row that the transaction already wrote. Other reads of a pessimistic transaction (the default) give no such promise.
+- **Other cases:** no order is promised. Two transactions that share no row get their timestamps from clocks on different nodes.
+
+For the full rules, see [Commit timestamp](https://github.com/camusdb/camusdb/blob/main/docs/transactions-locking-and-isolation.md#95-commit-timestamp) in the server documentation.
+
+To put the requests of one client session in order across processes, make each request write the same row, for example a row that holds the last request number of the session. The first rule then orders the commits.
+
+The commit timestamp is not the causal token. The causal token is a later reading of the server clock that the driver sends on later requests, so that they see the commit. It does not give the order of commits.

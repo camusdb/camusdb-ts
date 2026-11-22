@@ -8,6 +8,7 @@
 import type { CamusCacheMetadata } from '../cache.js';
 import type { CamusNodeStats } from '../node-stats.js';
 import type { ColumnValue } from '../column-value.js';
+import type { CamusHlcTimestamp } from '../hlc.js';
 import type { CamusProtocol } from '../config.js';
 import type { CamusTransactionOptions } from '../options.js';
 import type { CamusResultSet } from '../result-set.js';
@@ -225,6 +226,12 @@ export interface PipelineTransportResult {
   readonly committed: boolean;
 
   /**
+   * The commit timestamp of the transaction when `committed` is true. It is `undefined` when the
+   * transaction wrote nothing, and when the server is older than the field.
+   */
+  readonly commitTimestamp?: CamusHlcTimestamp | undefined;
+
+  /**
    * Why the commit did not happen: the first failed step, or the commit's own failure. It is
    * `undefined` when no commit was asked for, or when the commit succeeded.
    */
@@ -281,6 +288,9 @@ export interface CamusTransport {
    * Commits or rolls back the transaction the handle names. It is a single attempt: the caller
    * owns the `CADB0509` finalize-retry loop. `streamSlot` is the slot `startTransaction` reported;
    * gRPC pins the finalize to the same stream as the transaction's statements, and REST ignores it.
+   *
+   * On a commit, it reports the commit timestamp of the transaction. It reports `undefined` on a
+   * rollback, for a transaction that wrote nothing, and when the server is older than the field.
    */
   finalizeTransaction(
     commit: boolean,
@@ -291,7 +301,7 @@ export interface CamusTransport {
     streamSlot: number | undefined,
     timeoutSeconds: number,
     signal?: AbortSignal,
-  ): Promise<void>;
+  ): Promise<CamusHlcTimestamp | undefined>;
 
   /** Runs a `SELECT` and reports its decoded rows plus any cache and routing metadata. */
   executeQuery(request: TransportSqlRequest): Promise<QueryTransportResult>;

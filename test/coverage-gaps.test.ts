@@ -185,7 +185,7 @@ describe('CamusResultSet', () => {
 
 describe('formatHlc', () => {
   it('writes an instant the way the server does', () => {
-    expect(formatHlc({ l: 17n, c: 3 })).toBe('17:3');
+    expect(formatHlc({ n: 2, l: 17n, c: 3 })).toBe('HLC(2:17:3)');
   });
 });
 

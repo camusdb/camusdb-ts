@@ -566,7 +566,7 @@ class ScriptedTransport implements CamusTransport {
   }
 
   startTransaction = () => this.run<never>();
-  finalizeTransaction = () => this.run<void>();
+  finalizeTransaction = () => this.run<undefined>();
   executeQuery = (_request: TransportSqlRequest) => this.run<never>();
   executeQueryStream = () => this.run<never>();
   executeNonQuery = () => this.run<never>();

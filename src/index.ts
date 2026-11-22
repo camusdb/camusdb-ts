@@ -136,7 +136,7 @@ export { CAMUS_TELEMETRY_NAME } from './telemetry.js';
 
 // ─── Clocks ─────────────────────────────────────────────────────────────────
 
-export { formatHlc } from './hlc.js';
+export { compareHlc, formatHlc } from './hlc.js';
 export type { CamusHlcTimestamp } from './hlc.js';
 
 // ─── Process lifetime ───────────────────────────────────────────────────────

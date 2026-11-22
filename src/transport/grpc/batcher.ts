@@ -8,6 +8,7 @@
 import type { GrpcBatchOptions } from '../../config.js';
 import { CamusError } from '../../errors.js';
 import { CamusErrorCode } from '../../error-codes.js';
+import { hlcFromParts, type CamusHlcTimestamp } from '../../hlc.js';
 import { sanitizeErrorText } from '../error-text.js';
 import { FRAME_MAX_BYTES, FRAME_MAX_ITEMS, FRAME_PIPELINE_VERSION, frameCost } from './batch-frames.js';
 import { decodeCacheMetadata, decodeRoutingAdvice, fromWire } from './codec.js';
@@ -32,6 +33,16 @@ export interface BatchCausalToken {
 }
 
 export const EMPTY_CAUSAL_TOKEN: BatchCausalToken = Object.freeze({ n: 0, l: 0n, c: 0n });
+
+/**
+ * The result of a batched commit or conditional commit: the causal token, and the commit timestamp
+ * of the transaction. The commit timestamp is `undefined` when the transaction wrote nothing, and
+ * when the server is older than the field.
+ */
+export interface BatchCommitResult {
+  readonly token: BatchCausalToken;
+  readonly commitTimestamp: CamusHlcTimestamp | undefined;
+}
 
 /** One query, decoded from the schema, rows, and terminator that shared a request id. */
 export interface BatchQueryResult {
@@ -425,8 +436,8 @@ export class GrpcBatcher {
     request: GrpcSqlRequest,
     slotIndex: number,
     signal: AbortSignal | undefined,
-  ): Promise<BatchCausalToken> {
-    return this.enqueue<BatchCausalToken>(GrpcBatchStatementKind.Commit, request, slotIndex, signal);
+  ): Promise<BatchCommitResult> {
+    return this.enqueue<BatchCommitResult>(GrpcBatchStatementKind.Commit, request, slotIndex, signal);
   }
 
   async enqueueRollback(
@@ -444,7 +455,7 @@ export class GrpcBatcher {
    * exist yet.
    *
    * It returns one promise per operation. Each one settles with that operation's own answer — a
-   * `GrpcTxnHandle`, a `BatchQueryResult`, a `BatchNonQueryResult`, or a `BatchCausalToken` — or
+   * `GrpcTxnHandle`, a `BatchQueryResult`, a `BatchNonQueryResult`, or a `BatchCommitResult` — or
    * with its own error, as a lone operation's does.
    *
    * The operations go on the slot's inbox together, so no other operation of the same transaction
@@ -1289,10 +1300,17 @@ export class GrpcBatcher {
         const reply = response.commitReply!;
 
         this.complete(op, {
-          n: reply.causalTokenN,
-          l: fromWire(reply.causalTokenL),
-          c: fromWire(reply.causalTokenC),
-        } satisfies BatchCausalToken);
+          token: {
+            n: reply.causalTokenN,
+            l: fromWire(reply.causalTokenL),
+            c: fromWire(reply.causalTokenC),
+          },
+          commitTimestamp: hlcFromParts(
+            reply.commitTimestampN ?? 0,
+            fromWire(reply.commitTimestampL),
+            fromWire(reply.commitTimestampC),
+          ),
+        } satisfies BatchCommitResult);
         return;
       }
 

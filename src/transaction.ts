@@ -7,6 +7,7 @@
 
 import { CamusError } from './errors.js';
 import { CamusErrorCode } from './error-codes.js';
+import type { CamusHlcTimestamp } from './hlc.js';
 import type { CamusTransactionOptions } from './options.js';
 import { CamusPipeline } from './pipeline.js';
 import { delay } from './retry.js';
@@ -78,6 +79,8 @@ export class CamusTransaction {
    */
   private committedByPipeline = false;
 
+  private commitTimestampValue: CamusHlcTimestamp | undefined;
+
   /** The concurrency knobs this transaction was begun with, after every default was applied. */
   readonly options: CamusTransactionOptions;
 
@@ -133,6 +136,26 @@ export class CamusTransaction {
   /** The identity as one string, for logs and correlation. */
   get transactionId(): string {
     return `${this.txnIdPTValue.toString()}:${String(this.txnIdCounterValue)}`;
+  }
+
+  /**
+   * The commit timestamp of the transaction: the hybrid logical clock (HLC) timestamp that the
+   * server gives to every write of the transaction. A successful `commit()` or a pipeline commit
+   * sets it.
+   *
+   * It is `undefined` in these cases:
+   *
+   * - Before the commit, and after a rollback or a failed commit.
+   * - After the commit of a transaction that wrote nothing, for example a read-only transaction.
+   * - When the server is older than this field (before CamusDB server 0.18.4).
+   *
+   * Two transactions that write the same row are in commit-timestamp order. For other conflicts the
+   * order is not always promised. See "Commit timestamp" in `docs/transactions.md`. A commit that
+   * the driver retries after `CADB0509` reports the value of the commit that landed. Compare two
+   * values with `compareHlc`.
+   */
+  get commitTimestamp(): CamusHlcTimestamp | undefined {
+    return this.commitTimestampValue;
   }
 
   /** The endpoint this transaction is pinned to, or `undefined` while it has not started. */
@@ -243,11 +266,13 @@ export class CamusTransaction {
   }
 
   /**
-   * Records that a pipeline's conditional commit committed this transaction.
+   * Records that a pipeline's conditional commit committed this transaction, and the commit
+   * timestamp that the commit reported.
    *
    * @internal
    */
-  markCommittedByPipeline(): void {
+  markCommittedByPipeline(commitTimestamp: CamusHlcTimestamp | undefined): void {
+    this.commitTimestampValue = commitTimestamp;
     this.committedByPipeline = true;
     this.finalized = true;
   }
@@ -315,7 +340,9 @@ export class CamusTransaction {
 
       for (let attempt = 0; ; attempt++) {
         try {
-          await this.runtime.transport.finalizeTransaction(
+          // Only the attempt that answers sets the value. A `CADB0509` attempt throws before this
+          // line, and the retry on the same handle reports the commit that landed.
+          const commitTimestamp = await this.runtime.transport.finalizeTransaction(
             commit,
             target,
             this.runtime.database,
@@ -326,6 +353,7 @@ export class CamusTransaction {
             signal,
           );
 
+          if (commit) this.commitTimestampValue = commitTimestamp;
           this.finalized = true;
           return;
         } catch (error) {

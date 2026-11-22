@@ -5,6 +5,33 @@ Every notable change to this package is written here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the version
 numbers follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.16.0] — 2026-11-22
+
+### Added
+
+- `CamusTransaction.commitTimestamp` gives the commit timestamp of a transaction. This is the hybrid
+  logical clock (HLC) timestamp that the server gives to every write of the transaction. CamusDB
+  server 0.18.4 (server commit 63ecdb03) returns it in `CommitReply` fields 4 to 6 and in the REST
+  `commitTimestamp`. A successful `commit()` or `pipeline.commit()` sets it, from the attempt that
+  answers in the `CADB0509` retry loop. It is `undefined` before the commit, after a rollback or a
+  failed commit, for a transaction that wrote nothing, and with an older server. All-zero fields
+  read as `undefined`.
+- `compareHlc(a, b)` compares two `CamusHlcTimestamp` values by `l`, then `c`, then `n`, as the
+  server does.
+- [Transactions](docs/transactions.md) has a "Commit timestamp" section. It gives the cases where the
+  value is `undefined`, the order rules, and the difference from the causal token.
+- [Databases and DDL](docs/databases-and-ddl.md) has a "DDL in a transaction" section for the server
+  setting `transactional_ddl_enabled` (server commit 203a8bb6). The section lists the statements that
+  the server refuses with `CADB0538` in a transaction, and the other errors to expect.
+
+### Changed
+
+- `CamusHlcTimestamp` has a node id `n`. It is zero in `CamusCacheMetadata.cachedAtHlc`, because the
+  server does not send it there. Code that builds a `CamusHlcTimestamp` must now give `n`.
+- `formatHlc` writes `HLC(n:l:c)`, the format of the server logs. It wrote `l:c` before, also for
+  `cachedAtHlc`.
+- `proto/camus_sql.proto` has the commit timestamp fields of `CommitReply`.
+
 ## [0.15.1] — 2026-11-16
 
 ### Fixed

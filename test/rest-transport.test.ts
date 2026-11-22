@@ -187,7 +187,7 @@ describe('executeQuery', () => {
 
     expect(result.cacheMetadata?.isHit).toBe(true);
     expect(result.cacheMetadata?.ageMs).toBe(120);
-    expect(result.cacheMetadata?.cachedAtHlc).toEqual({ l: 17n, c: 3 });
+    expect(result.cacheMetadata?.cachedAtHlc).toEqual({ n: 0, l: 17n, c: 3 });
     expect(result.routing?.preferredNodeId).toBe('camus-a:7070');
   });
 

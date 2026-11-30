@@ -11,6 +11,8 @@ import { CamusTokenProvider } from './auth/token-provider.js';
 import type { ResolvedConfig } from './config.js';
 import { CamusProtocol, CamusRoutingMode, deploymentKey, resolveBackupEndpoint } from './config.js';
 import { CamusEndpointPool } from './endpoint-pool.js';
+import { CamusErrorCode } from './error-codes.js';
+import { CamusError } from './errors.js';
 import { CamusPreparedStatementPolicy } from './prepared/policy.js';
 import { CamusStatementRouter } from './routing/router.js';
 import { AuthenticatingTransport } from './transport/authenticating-transport.js';
@@ -44,12 +46,15 @@ export class ClientRuntime {
   /** Learned routing, or `undefined` when routing is off — which is the default. */
   readonly router: CamusStatementRouter | undefined;
 
-  /** The database statements run against. `changeDatabase` moves it. */
-  database: string;
+  /**
+   * The database statements run against, or `undefined` when the configuration names none.
+   * `changeDatabase` moves it.
+   */
+  databaseName: string | undefined;
 
   constructor(config: ResolvedConfig) {
     this.config = config;
-    this.database = config.database;
+    this.databaseName = config.database;
 
     this.pool = CamusEndpointPool.forEndpoints(config.endpointList);
 
@@ -79,11 +84,29 @@ export class ClientRuntime {
     });
 
     this.preparedStatements = CamusPreparedStatementPolicy.forKey(
-      `${deployment}|${config.database}|${String(config.maxAutoPrepare)}|${String(config.autoPrepareMinUsages)}`,
+      `${deployment}|${config.database ?? ''}|${String(config.maxAutoPrepare)}|${String(config.autoPrepareMinUsages)}`,
       () => new CamusPreparedStatementPolicy(config.maxAutoPrepare, config.autoPrepareMinUsages),
     );
 
     this.router = this.buildRouter(deployment);
+  }
+
+  /**
+   * The database for a call that runs against one: a statement, a transaction, a pipeline, or
+   * `createDatabase()` and `dropDatabase()` with no name.
+   *
+   * A client does not need a database to be built, so a client that only creates, branches, or
+   * drops databases by name leaves it out. Such a client used to be refused at construction, and
+   * admin code had to name some other database that the call never used.
+   *
+   * @throws CamusError `Database is required.` when the configuration names no database.
+   */
+  get database(): string {
+    if (this.databaseName === undefined) {
+      throw new CamusError(CamusErrorCode.Generic, 'Database is required.');
+    }
+
+    return this.databaseName;
   }
 
   /** The request timeout in seconds. */

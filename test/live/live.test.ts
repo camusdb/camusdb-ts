@@ -782,6 +782,23 @@ describe('database branching', () => {
     await client.createDatabase(name, { ifNotExists: true });
     await client.dropDatabase(name);
   });
+
+  // The admin client names no database: it is built from an endpoint alone.
+  it('branches, creates, and drops with a client that names no database', async () => {
+    await using admin = new CamusClient({ endpoint: REST_ENDPOINT, timeoutSeconds: 30, ...CREDENTIALS });
+
+    const branch = uniqueName('branch');
+    const name = uniqueName('db');
+
+    await admin.createBranchDatabase(branch, DATABASE);
+    branches.push(branch);
+    await admin.createDatabase(name);
+
+    expect((await admin.showBranches(DATABASE)).map((row) => row.database)).toContain(branch);
+    await expect(admin.query('SELECT 1')).rejects.toMatchObject({ message: 'Database is required.' });
+
+    await admin.dropDatabase(name);
+  });
 });
 
 describe('the query result cache', () => {

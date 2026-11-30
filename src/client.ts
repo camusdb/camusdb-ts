@@ -177,9 +177,9 @@ export class CamusClient implements AsyncDisposable {
     return this.runtime.config;
   }
 
-  /** The database statements run against. */
+  /** The database statements run against, or an empty string when the configuration names none. */
   get database(): string {
-    return this.runtime.database;
+    return this.runtime.databaseName ?? '';
   }
 
   /** The wire protocol this client speaks. */
@@ -227,7 +227,7 @@ export class CamusClient implements AsyncDisposable {
       );
     }
 
-    this.runtime.database = database;
+    this.runtime.databaseName = database;
   }
 
   /** The configuration as text, with every secret masked. Safe to log. */
@@ -694,6 +694,8 @@ export class CamusClient implements AsyncDisposable {
     options: CamusTransactionOptions = {},
     signal?: AbortSignal,
   ): Promise<CamusTransaction> {
+    // Read first, so that a client without a database rejects here, also when BEGIN is deferred.
+    const database = this.runtime.database;
     const effective = this.resolveTransactionOptions(options);
     const router = this.runtime.router;
 
@@ -706,7 +708,7 @@ export class CamusClient implements AsyncDisposable {
 
         return this.runtime.transport.startTransaction(
           endpoint,
-          this.runtime.database,
+          database,
           effective,
           this.runtime.timeoutSeconds,
           signal,
@@ -726,11 +728,7 @@ export class CamusClient implements AsyncDisposable {
     // An explicit affinity begins the transaction here, on the named statement's learned endpoint,
     // falling back to rotation when nothing is learned. Without one, the first statement chooses.
     if (router !== undefined && effective.affinity !== undefined) {
-      const learned = router.selectEndpoint(
-        this.runtime.database,
-        effective.affinity,
-        CamusRouteOpKind.Query,
-      );
+      const learned = router.selectEndpoint(database, effective.affinity, CamusRouteOpKind.Query);
 
       await deferred.ensureStarted(learned.endpoint, signal);
     }
@@ -834,7 +832,7 @@ export class CamusClient implements AsyncDisposable {
 
   /** Whether a statement is currently kept prepared for this client's database. */
   isPrepared(sql: string): boolean {
-    return this.runtime.preparedStatements.isPrepared(this.runtime.database, sql);
+    return this.runtime.preparedStatements.isPrepared(this.runtime.databaseName ?? '', sql);
   }
 
   // ─── Authentication ───────────────────────────────────────────────────────
@@ -882,6 +880,9 @@ export class CamusClient implements AsyncDisposable {
    *
    * With `ifNotExists`, a creation that loses a registration race is treated as success. The caller
    * asked for the database to exist, and it does.
+   *
+   * With no name, it creates the client's database, and it rejects with `Database is required.`
+   * when the configuration names none.
    */
   async createDatabase(
     database: string = this.runtime.database,
@@ -889,7 +890,7 @@ export class CamusClient implements AsyncDisposable {
   ): Promise<void> {
     const ifNotExists = options.ifNotExists === true;
 
-    await this.withTransientRetry(async () => {
+    const create = async (): Promise<void> => {
       try {
         await this.runtime.transport.createDatabase(
           this.runtime.nextEndpoint(),
@@ -908,11 +909,16 @@ export class CamusClient implements AsyncDisposable {
 
         throw error;
       }
-    }, options.signal);
+    };
+
+    await this.withTransientRetry(create, options.signal, database);
   }
 
-  /** Drops a database and everything in it. */
-  dropDatabase(
+  /**
+   * Drops a database and everything in it. With no name, it drops the client's database, and it
+   * rejects with `Database is required.` when the configuration names none.
+   */
+  async dropDatabase(
     database: string = this.runtime.database,
     options: { signal?: AbortSignal } = {},
   ): Promise<void> {
@@ -944,6 +950,7 @@ export class CamusClient implements AsyncDisposable {
           options.signal,
         ),
       options.signal,
+      branchName,
     );
   }
 
@@ -951,7 +958,7 @@ export class CamusClient implements AsyncDisposable {
    * Every transitive descendant of a database, ordered by depth and then by name. A database with
    * no descendants reports an empty list.
    */
-  showBranches(
+  async showBranches(
     database: string = this.runtime.database,
     options: { signal?: AbortSignal } = {},
   ): Promise<CamusBranchRow[]> {
@@ -967,7 +974,7 @@ export class CamusClient implements AsyncDisposable {
    * The ancestry chain of a database, from its nearest parent to the root. A root database reports
    * an empty list.
    */
-  showAncestors(
+  async showAncestors(
     database: string = this.runtime.database,
     options: { signal?: AbortSignal } = {},
   ): Promise<CamusBranchRow[]> {
@@ -1250,9 +1257,11 @@ export class CamusClient implements AsyncDisposable {
     };
   }
 
+  /** Retries a database creation. `database` is the name it creates, for the retry metric. */
   private async withTransientRetry<T>(
     operation: () => Promise<T>,
     signal: AbortSignal | undefined,
+    database: string,
   ): Promise<T> {
     const maxAttempts = 5;
 
@@ -1262,7 +1271,7 @@ export class CamusClient implements AsyncDisposable {
       } catch (error) {
         if (attempt >= maxAttempts || !isRetryable(error)) throw error;
 
-        recordRetry(CamusRetryKind.CreateDatabase, error, { database: this.runtime.database });
+        recordRetry(CamusRetryKind.CreateDatabase, error, { database });
 
         const base = Math.min(50 * 2 ** (attempt - 1), 800);
         const jitter = base * 0.25 * (2 * Math.random() - 1);

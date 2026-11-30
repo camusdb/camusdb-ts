@@ -159,8 +159,15 @@ export interface CamusClientOptions {
    */
   readonly endpoint: string | readonly string[];
 
-  /** The database name sent with every request. */
-  readonly database: string;
+  /**
+   * The database name sent with every statement, transaction, and pipeline.
+   *
+   * It is optional. A client without it can create, branch, drop, and list databases by name, ping,
+   * read node stats, and run backups. A statement, a transaction, and `createDatabase()` or
+   * `dropDatabase()` with no name reject with `Database is required.` on such a client.
+   * `changeDatabase` sets it later.
+   */
+  readonly database?: string;
 
   /** The request timeout in seconds. Default 10. */
   readonly timeoutSeconds?: number;
@@ -260,7 +267,8 @@ export interface CamusClientOptions {
 /** The settings a client actually runs on, after both input forms are resolved. */
 export interface ResolvedConfig {
   readonly endpointList: string;
-  readonly database: string;
+  /** `undefined` when the configuration names no database. */
+  readonly database: string | undefined;
   readonly timeoutSeconds: number;
   readonly protocol: CamusProtocol;
   readonly credentials: CamusCredentials;
@@ -298,11 +306,13 @@ export function resolveOptions(options: CamusClientOptions): ResolvedConfig {
     throw new CamusError(CamusErrorCode.Generic, 'Endpoint is required.');
   }
 
-  if (typeof options.database !== 'string') {
-    throw new CamusError(CamusErrorCode.Generic, 'Database is required.');
-  }
+  if (options.database !== undefined) {
+    if (typeof options.database !== 'string') {
+      throw new CamusError(CamusErrorCode.Generic, 'Database must be a string.');
+    }
 
-  ensureValidDatabase(options.database);
+    ensureValidDatabase(options.database);
+  }
 
   const config: ResolvedConfig = {
     endpointList,
@@ -357,13 +367,11 @@ export function resolveConnectionString(connectionString: string): ResolvedConfi
     throw new CamusError(CamusErrorCode.Generic, 'Endpoint is required.');
   }
 
+  // Optional: a client that only creates, branches, or drops databases by name needs none. A
+  // statement on such a client rejects with "Database is required." — see `ClientRuntime.database`.
   const database = settings.get('Database');
 
-  if (database === undefined) {
-    throw new CamusError(CamusErrorCode.Generic, 'Database is required.');
-  }
-
-  ensureValidDatabase(database);
+  if (database !== undefined) ensureValidDatabase(database);
 
   const config: ResolvedConfig = {
     endpointList,
@@ -515,7 +523,9 @@ export function deploymentKey(config: ResolvedConfig): string {
 export function describeConfig(config: ResolvedConfig): string {
   if (config.connectionString !== undefined) return redactConnectionString(config.connectionString);
 
-  const parts = [`Endpoint=${config.endpointList}`, `Database=${config.database}`];
+  const parts = [`Endpoint=${config.endpointList}`];
+
+  if (config.database !== undefined) parts.push(`Database=${config.database}`);
 
   if (config.protocol !== CamusProtocol.Rest) parts.push(`Protocol=${config.protocol}`);
   if (config.credentials.user !== undefined) parts.push(`User=${config.credentials.user};Password=***`);

@@ -161,9 +161,15 @@ describe('resolveConnectionString', () => {
     ).toEqual({ accessToken: 'abc' });
   });
 
-  it('refuses a missing endpoint or database', () => {
+  it('refuses a missing endpoint', () => {
     expect(() => resolveConnectionString('Database=test')).toThrow(CamusError);
-    expect(() => resolveConnectionString('Endpoint=http://localhost:8082')).toThrow(CamusError);
+  });
+
+  // A client that only creates, branches, or drops databases by name needs no database. A
+  // statement on it rejects instead; see test/no-database.test.ts.
+  it('accepts a missing database', () => {
+    expect(resolveConnectionString('Endpoint=http://localhost:8082').database).toBeUndefined();
+    expect(resolveOptions({ endpoint: 'http://localhost:8082' }).database).toBeUndefined();
   });
 
   it('keeps only routing nodes that map a configured endpoint', () => {

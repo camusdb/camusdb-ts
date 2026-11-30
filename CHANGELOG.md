@@ -5,6 +5,20 @@ Every notable change to this package is written here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the version
 numbers follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.16.1] — 2026-11-30
+
+### Changed
+
+- `database` (`Database=`) is optional. A client built from an endpoint alone can create, branch,
+  drop and list databases by name, ping, read node stats and run backups. Before, the constructor
+  threw `Database is required.`, so admin code had to name some database that the calls did not use.
+- On a client without a database, a statement, `beginTransaction` (also with `deferBegin`),
+  `transaction`, and `createDatabase()`, `dropDatabase()`, `showBranches()` or `showAncestors()` with
+  no name reject with `CADB0000` `Database is required.` before anything is sent. `client.database`
+  is an empty string until `changeDatabase` sets it.
+- A retried `createBranchDatabase` records the branch name in the retry metric, and a retried
+  `createDatabase(name)` records `name`. Before, both recorded the client's database.
+
 ## [0.16.0] — 2026-11-22
 
 ### Added

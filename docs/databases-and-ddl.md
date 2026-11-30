@@ -21,6 +21,29 @@ client.changeDatabase('analytics'); // sends nothing
 - When many clients create databases at the same time, the server can refuse one for a short time. The driver retries this.
 - With `ifNotExists`, a database that another client created at the same time is a success.
 
+### A client without a database
+
+A client that only creates, branches, drops or lists databases by name does not need `database`. Make it with `endpoint` only:
+
+```ts
+await using admin = new CamusClient({ endpoint: 'http://localhost:5095' });
+// or: CamusClient.fromConnectionString('Endpoint=http://localhost:5095')
+
+await admin.createDatabase('questline', { ifNotExists: true });
+await admin.createBranchDatabase('questline-pr-12', 'questline');
+await admin.dropDatabase('questline-pr-12');
+```
+
+On such a client, `ping`, `nodeStats` and `backups` also work. `client.database` is an empty string. These calls reject with `CADB0000` `Database is required.` before the driver sends anything:
+
+- a statement (`query`, `queryStream`, `scalar`, `execute`, `executeDdl`, `insert`, `prepare`),
+- `beginTransaction` and `transaction`, also with `deferBegin`,
+- `createDatabase()`, `dropDatabase()`, `showBranches()` and `showAncestors()` with no name.
+
+`changeDatabase('name')` sets the database. After that, the statements work.
+
+Up to 0.16.0, the constructor threw `Database is required.` without `database`. Admin code had to name some database, which the admin calls did not use.
+
 ## Schema statements (DDL)
 
 The driver sends DDL to the DDL route of the server. `execute` and `executeDdl` both do this, and both report 0 rows.

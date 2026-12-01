@@ -559,6 +559,20 @@ describe('retry', () => {
     expect(delay).toBeLessThanOrEqual(25);
   });
 
+  it('gives the same base delays as the .NET and Python drivers', () => {
+    // Math.random() = 0.5 removes the jitter: the delay is the base, min(20 ms x 2^(attempt - 1), 400 ms).
+    const random = vi.spyOn(Math, 'random').mockReturnValue(0.5);
+
+    try {
+      expect(computeDelayMs(1)).toBe(20);
+      expect(computeDelayMs(2)).toBe(40);
+      expect(computeDelayMs(5)).toBe(320);
+      expect(computeDelayMs(6)).toBe(400);
+    } finally {
+      random.mockRestore();
+    }
+  });
+
   it('stops walking a cause chain that points at itself', () => {
     const looping: { cause?: unknown } = new Error('outer');
     looping.cause = looping;

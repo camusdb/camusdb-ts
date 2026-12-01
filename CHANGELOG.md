@@ -5,6 +5,14 @@ Every notable change to this package is written here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the version
 numbers follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.16.2] — 2026-11-30
+
+### Changed
+
+- No change to the package code. A unit test checks that `computeDelayMs` gives the same base delays
+  as the .NET (0.19.10) and Python (0.2.6) drivers: 20, 40, 320 and 400 ms for retries 1, 2, 5 and
+  6. Those two drivers waited 40 ms before the first retry until those versions.
+
 ## [0.16.1] — 2026-11-30
 
 ### Changed

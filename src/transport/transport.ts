@@ -291,6 +291,10 @@ export interface CamusTransport {
    *
    * On a commit, it reports the commit timestamp of the transaction. It reports `undefined` on a
    * rollback, for a transaction that wrote nothing, and when the server is older than the field.
+   *
+   * It rejects with a `FinalizeTimeoutError` when no answer arrives within `timeoutSeconds` and the
+   * caller did not abort. The server can still finalize the transaction after that, so the outcome
+   * is unknown, unlike a `CamusError`, which carries the server's answer.
    */
   finalizeTransaction(
     commit: boolean,
@@ -434,4 +438,38 @@ export function hasTransaction(
   request: Pick<TransportSqlRequest, 'txnIdPT' | 'txnIdCounter'>,
 ): request is typeof request & { txnIdPT: bigint; txnIdCounter: number } {
   return request.txnIdPT !== undefined && request.txnIdCounter !== undefined;
+}
+
+/**
+ * The error of a commit or a rollback that got no answer within its timeout, as
+ * `CamusTransport.finalizeTransaction` specifies it for every transport.
+ *
+ * It is not a `CamusError`. A `CamusError` carries an answer, and this error says that none came:
+ * the request can have reached the server, which then finalizes without the client, so the
+ * outcome is unknown. `CamusTransaction` sends the finalize again, and reports `CADB0509` with this
+ * error as its cause when the outcome stays unknown. It never reaches a caller on its own.
+ *
+ * @internal
+ */
+export class FinalizeTimeoutError extends Error {
+  override readonly name = 'TimeoutError';
+
+  constructor(commit: boolean, endpoint: string, timeoutSeconds: number, options?: { cause?: unknown }) {
+    super(
+      `The ${commit ? 'COMMIT' : 'ROLLBACK'} sent to ${endpointOrigin(endpoint)} got no answer within ` +
+        `${String(timeoutSeconds)} s`,
+      options,
+    );
+
+    Object.setPrototypeOf(this, new.target.prototype);
+  }
+}
+
+/** The scheme, host, and port of an endpoint, without a user, a password, or a path. */
+function endpointOrigin(endpoint: string): string {
+  try {
+    return new URL(endpoint).origin;
+  } catch {
+    return 'the CamusDB endpoint';
+  }
 }

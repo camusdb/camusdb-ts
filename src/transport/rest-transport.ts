@@ -31,7 +31,7 @@ import {
   showBranchesSql,
 } from './branch-statements.js';
 import { envelopeError } from './error-text.js';
-import { openHttp, readBody, sendHttpText, sendJson, translateErrorBody } from './http.js';
+import { openHttp, passedDeadline, readBody, sendHttpText, sendJson, translateErrorBody } from './http.js';
 import { NDJSON_CONTENT_TYPE, NdjsonRowSource } from './ndjson-row-source.js';
 import { keepJsonbText, resultSetFromWire } from './rest-decode.js';
 import type { RestPreparedStatement } from './rest-prepared-cache.js';
@@ -48,7 +48,7 @@ import type {
   TransportPipelineRequest,
   TransportSqlRequest,
 } from './transport.js';
-import { hasTransaction } from './transport.js';
+import { FinalizeTimeoutError, hasTransaction } from './transport.js';
 import { runSequentialPipeline } from './sequential-pipeline.js';
 
 /** The `{status, code, message}` envelope every REST route wraps its reply in. */
@@ -156,13 +156,32 @@ export class RestTransport implements CamusTransport {
     // REST does not pin a transaction to a stream, so the slot means nothing here.
     const path = commit ? 'commit-transaction' : 'rollback-transaction';
 
-    const body = await this.post<CommitTransactionResponseBody>(
-      endpoint,
-      [path],
-      { databaseName: database, txnIdPT, txnIdCounter },
-      timeoutSeconds,
-      signal,
-    );
+    // The token comes first, outside the deadline test below: a login that times out sent no
+    // finalize, so its timeout is not a lost answer.
+    const token = await this.token(signal);
+
+    let body: CommitTransactionResponseBody;
+
+    try {
+      body = await sendJson<CommitTransactionResponseBody>(this.pool, {
+        endpoint,
+        path: [path],
+        method: 'POST',
+        body: { databaseName: database, txnIdPT, txnIdCounter },
+        token,
+        timeoutSeconds,
+        signal,
+      });
+    } catch (error) {
+      // Our own deadline, not the caller's cancellation. The request can have reached the server,
+      // which then finalizes without us: the outcome is unknown, and the caller must not read the
+      // timeout as a failed commit. `openHttp` already set the endpoint aside.
+      if (signal?.aborted !== true && passedDeadline(error)) {
+        throw new FinalizeTimeoutError(commit, endpoint, timeoutSeconds, { cause: error });
+      }
+
+      throw error;
+    }
 
     if (body.status !== 'ok') {
       throw envelopeError(body, CamusErrorCode.Generic, commit ? 'Commit failed' : 'Rollback failed');

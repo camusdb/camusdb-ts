@@ -1299,7 +1299,8 @@ function encodeUnprefixed(values: Parameters): Map<string, ColumnValue> {
 
 async function rollbackQuietly(transaction: CamusTransaction): Promise<void> {
   try {
-    await transaction.rollback();
+    // One attempt after a lost answer, as a dispose makes: the error is dropped either way.
+    await transaction.rollbackOnUnwind();
   } catch {
     // The work already failed, and that is the failure worth reporting. An abandoned transaction
     // is ended by the server's own session timeout.

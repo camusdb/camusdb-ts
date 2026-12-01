@@ -14,6 +14,7 @@ import { delay } from './retry.js';
 import type { ClientRuntime } from './runtime.js';
 import { CamusRouteOpKind } from './routing/route-cache.js';
 import { CamusRetryKind, recordRetry, traced } from './telemetry.js';
+import { FinalizeTimeoutError } from './transport/transport.js';
 import type { StartTransactionResult } from './transport/transport.js';
 
 /**
@@ -286,7 +287,15 @@ export class CamusTransaction {
     return this.committedByPipeline;
   }
 
-  /** Makes this transaction's writes durable. */
+  /**
+   * Makes this transaction's writes durable.
+   *
+   * It waits for the server's answer for `timeoutSeconds`, but at least 20 seconds, because the
+   * server can take up to 15 seconds to decide a commit during a failover. A commit whose answer
+   * does not arrive is sent once more on the same transaction. When the outcome stays unknown, it
+   * rejects with `CADB0509`: the transaction can have committed, so do not run it again from
+   * `BEGIN`. `rollback` waits and resends the same way.
+   */
   commit(signal?: AbortSignal): Promise<void> {
     return this.finalize(true, signal);
   }
@@ -297,17 +306,40 @@ export class CamusTransaction {
   }
 
   /**
+   * The rollback that a scope issues as it unwinds, by `[Symbol.asyncDispose]` or by
+   * `CamusClient.transaction` after its work threw. It does not send the rollback again after a
+   * lost answer: the caller drops the result, and the server rolls back an idle transaction on its
+   * own, so a second wait would only hold up the unwind. It still throws; the caller swallows.
+   *
+   * @internal
+   */
+  rollbackOnUnwind(): Promise<void> {
+    return this.finalize(false, undefined, false);
+  }
+
+  /**
    * Issues a commit or a rollback, and resolves a `CADB0509` outcome by re-issuing the **same**
    * finalize on the **same** handle, bounded and backing off.
    *
    * `CADB0509` says the outcome is not known yet. The transaction is not dead, so the operation
    * must never be replayed from `BEGIN`: that could apply an already-durable commit a second time.
-   * Every other failure reaches the caller.
+   *
+   * A finalize whose answer did not arrive in time has the same unknown outcome. It is sent again
+   * on the same handle once, when `resendLostAnswer` allows it. While the first attempt still runs,
+   * the server refuses the copy with `CADB0501`, and the loop waits for it. When the outcome stays
+   * unknown, the caller gets `CADB0509`, never the timeout or the error of a later attempt, so no
+   * application reads a commit that can have landed as a failed one.
+   *
+   * Without a lost answer, every other failure reaches the caller.
    *
    * A deferred transaction that ran no statement is started here first, on the pool's rotation, so
    * the server sees the same `BEGIN` and finalize pair it always did.
    */
-  private async finalize(commit: boolean, signal: AbortSignal | undefined): Promise<void> {
+  private async finalize(
+    commit: boolean,
+    signal: AbortSignal | undefined,
+    resendLostAnswer = true,
+  ): Promise<void> {
     // A pipeline committed this transaction already. A rollback has nothing to undo. A second
     // commit is a mistake of the caller, and the server would only answer that it does not know
     // the transaction.
@@ -333,10 +365,16 @@ export class CamusTransaction {
 
     const target = await this.ensureStarted(undefined, signal);
     const name = commit ? 'COMMIT' : 'ROLLBACK';
+    const timeoutSeconds = finalizeTimeoutSeconds(this.runtime.timeoutSeconds);
 
     // One span over every attempt. Each retry is a `camusdb.retry` event on it.
     await traced(this.runtime, { operationName: name }, async (operation) => {
       operation?.setEndpoint(target);
+
+      // The first attempt whose answer did not arrive. From then on the outcome is unknown,
+      // whatever a later attempt answers short of success: the lost attempt can have committed.
+      let lostAnswer: FinalizeTimeoutError | undefined;
+      let lostAnswers = 0;
 
       for (let attempt = 0; ; attempt++) {
         try {
@@ -349,7 +387,7 @@ export class CamusTransaction {
             this.txnIdPTValue,
             this.txnIdCounterValue,
             this.streamSlot,
-            this.runtime.timeoutSeconds,
+            timeoutSeconds,
             signal,
           );
 
@@ -357,11 +395,38 @@ export class CamusTransaction {
           this.finalized = true;
           return;
         } catch (error) {
-          if (
-            !CamusError.is(error) ||
-            error.code !== CamusErrorCode.FinalizeUnresolved ||
-            attempt >= MAX_FINALIZE_ATTEMPTS
-          ) {
+          let retryReason: string;
+
+          if (CamusError.is(error) && error.code === CamusErrorCode.FinalizeUnresolved) {
+            if (attempt >= MAX_FINALIZE_ATTEMPTS) throw error;
+
+            retryReason = error.code;
+          } else if (error instanceof FinalizeTimeoutError) {
+            lostAnswer ??= error;
+            lostAnswers++;
+
+            if (
+              !resendLostAnswer ||
+              lostAnswers > MAX_LOST_ANSWER_RESENDS ||
+              attempt >= MAX_FINALIZE_ATTEMPTS
+            ) {
+              throw finalizeOutcomeUnknown(commit, lostAnswer, error);
+            }
+
+            retryReason = 'timeout';
+          } else if (lostAnswer !== undefined && CamusError.is(error)) {
+            // The server answered the resend. `CADB0501` says the lost attempt still runs, so its
+            // outcome is still to come. Any other answer cannot say what the lost attempt did: an
+            // unknown transaction, for one, is what a server that finished it and forgot the
+            // handle answers.
+            if (error.code !== CamusErrorCode.FinalizeInProgress || attempt >= MAX_FINALIZE_ATTEMPTS) {
+              throw finalizeOutcomeUnknown(commit, lostAnswer, error);
+            }
+
+            retryReason = error.code;
+          } else {
+            // Without a lost answer, the server's answer stands. The caller's own cancellation is
+            // never a `CamusError`, so it reaches the caller as it is, also after a lost answer.
             throw error;
           }
 
@@ -369,6 +434,7 @@ export class CamusTransaction {
             database: this.runtime.database,
             operationName: name,
             operation,
+            errorType: retryReason,
           });
 
           await delay(finalizeDelayMs(attempt), signal);
@@ -395,7 +461,7 @@ export class CamusTransaction {
     if (!this.startedValue && this.startPromise === undefined) return;
 
     try {
-      await this.rollback();
+      await this.rollbackOnUnwind();
     } catch {
       // Nothing useful can be done while a scope is unwinding.
     }
@@ -416,6 +482,57 @@ export class CamusTransaction {
  * reaches the caller. The server's own session timeout is the ultimate backstop.
  */
 const MAX_FINALIZE_ATTEMPTS = 10;
+
+/**
+ * The shortest wait for the answer to a `COMMIT` or `ROLLBACK`, in seconds. The server retries a
+ * finalize whose outcome is not known for up to `transaction_finalize_retry_budget_ms` (15 s by
+ * default) before it answers, and the 10 s request timeout gave up first: the application then got
+ * an unclassified timeout for a commit the server decided seconds later. A server with a larger
+ * budget needs a `timeoutSeconds` above it, which this floor then lets through.
+ *
+ * @internal
+ */
+export const FINALIZE_TIMEOUT_FLOOR_SECONDS = 20;
+
+/**
+ * How many times a `COMMIT` or `ROLLBACK` whose answer did not arrive is sent again. With the floor
+ * above, a lost answer means the node or the network failed, and the server also refuses a copy of a
+ * finalize that still runs: one resend finds the outcome when the server kept it, and more would
+ * only extend the wait.
+ */
+const MAX_LOST_ANSWER_RESENDS = 1;
+
+/**
+ * The timeout of a finalize call: the request timeout, but never less than
+ * `FINALIZE_TIMEOUT_FLOOR_SECONDS`. Statements keep the request timeout. The configuration always
+ * holds a positive timeout, so there is no "no deadline" value to keep.
+ *
+ * @internal
+ */
+export function finalizeTimeoutSeconds(requestTimeoutSeconds: number): number {
+  return Math.max(requestTimeoutSeconds, FINALIZE_TIMEOUT_FLOOR_SECONDS);
+}
+
+/**
+ * The `CADB0509` for a finalize whose answer was lost and that no later attempt resolved. `last` is
+ * what ended the loop: a second timeout, or an answer that cannot say what the lost attempt did,
+ * such as an unknown transaction after that attempt finished and the server forgot the handle.
+ */
+function finalizeOutcomeUnknown(commit: boolean, lostAnswer: FinalizeTimeoutError, last: Error): CamusError {
+  const name = commit ? 'COMMIT' : 'ROLLBACK';
+  const cause =
+    lostAnswer === last
+      ? lostAnswer.message
+      : `${lostAnswer.message}; the ${name} sent again got: ${last.message}`;
+  const advice = commit
+    ? 'The transaction can have committed. Send COMMIT again on this transaction, or check whether its ' +
+      'writes applied; do not run it again from BEGIN.'
+    : 'Send ROLLBACK again on this transaction; the server also rolls back a transaction that stays idle.';
+
+  const message = `The outcome of the ${name} is not known (${cause}). ${advice}`;
+
+  return new CamusError(CamusErrorCode.FinalizeUnresolved, message, { cause: last });
+}
 
 /**
  * The finalize back-off: 50 ms doubling to about 3.2 seconds, which matches the server's contract

@@ -73,7 +73,27 @@ await withRetry(async () => {
 
 ## Unknown commit result
 
-A commit can fail with `CADB0509`: the server does not know the result yet. The driver sends the same commit again on the same transaction, up to ten times, with a wait between tries. It never runs the work again, because the first commit can be durable. `isRetryable` is `false` for `CADB0509`.
+A commit can fail with `CADB0509`: the server does not know the result yet. The driver sends the same commit again on the same transaction, up to ten times, with a wait between tries. It never runs the work again, because the first commit can be durable. `isRetryable` is `false` for `CADB0509`, also when its `cause` is a retryable error.
+
+### The commit timeout
+
+During a failover, the server can take up to 15 seconds to decide a commit. The server setting `transaction_finalize_retry_budget_ms` sets this time. So `commit` and `rollback` wait for the answer for `timeoutSeconds`, but at least 20 seconds. Statements wait `timeoutSeconds`. If your server has a larger budget, set `timeoutSeconds` above it.
+
+When the answer of a commit does not arrive in that time, the result is not known: the server can still commit. The driver sends the same commit again, one time, on the same transaction:
+
+- The server answers: you get that answer.
+- The server refuses it with `CADB0501`, because the first commit still runs: the driver waits and sends it again, within the same limit of ten tries.
+- The answer does not arrive again, or the server gives another error: you get `CADB0509`. The `cause` is the last error. For example, `CADB0400` "Unknown transaction" means that the first commit ended and the server forgot the transaction, so it can have committed.
+
+After this `CADB0509`, the transaction can have committed. Call `commit` again on the same transaction, or check whether its writes are in the database. Do not run the work again from `BEGIN`. `client.transaction` does not run it again.
+
+A rollback works the same way. After its `CADB0509`, call `rollback` again. The server also rolls back a transaction that stays idle.
+
+The rollback of `await using`, and the rollback of `client.transaction` after your function throws, are not sent again after a lost answer. The driver ignores their errors, and the server rolls back the idle transaction.
+
+When you cancel with an `AbortSignal`, the driver throws the abort error as it is, and does not send the commit again.
+
+Before 0.16.3, `commit` and `rollback` used `timeoutSeconds`, and an answer that did not arrive gave `CADB0000`.
 
 ## Pipelines
 

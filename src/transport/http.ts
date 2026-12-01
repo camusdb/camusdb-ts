@@ -58,6 +58,33 @@ export interface HttpExchange {
   readonly release: () => void;
 }
 
+/**
+ * The error a request's own deadline ends it with. A caller sees it as any transport failure: a
+ * `CamusError` with the generic code. Its class lets a route that must tell a lost answer from a
+ * failure, the finalize of a transaction, see that the deadline passed. See `passedDeadline`.
+ *
+ * @internal
+ */
+export class RequestDeadlineError extends CamusError {
+  constructor(timeoutSeconds: number) {
+    super(CamusErrorCode.Generic, `The request timed out after ${String(timeoutSeconds)}s.`);
+  }
+}
+
+/**
+ * True when `error` says that the request's own deadline passed: the deadline's error, which a body
+ * read throws as it is, or the transport failure that `openHttp` wraps around it. The caller's own
+ * cancellation is never one.
+ *
+ * @internal
+ */
+export function passedDeadline(error: unknown): boolean {
+  return (
+    error instanceof RequestDeadlineError ||
+    (CamusError.is(error) && error.cause instanceof RequestDeadlineError)
+  );
+}
+
 /** A response with its body read as text. */
 export interface HttpTextResponse {
   readonly status: number;
@@ -337,9 +364,7 @@ function combineSignals(
 
   const controller = new AbortController();
   const timer = setTimeout(() => {
-    controller.abort(
-      new CamusError(CamusErrorCode.Generic, `The request timed out after ${String(timeoutSeconds)}s.`),
-    );
+    controller.abort(new RequestDeadlineError(timeoutSeconds));
   }, timeoutSeconds * 1000);
 
   // Node keeps the process alive for a pending timer; a driver's deadline must not do that.

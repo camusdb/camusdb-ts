@@ -544,16 +544,24 @@ export function operationName(sql: string): string | undefined {
 /**
  * Counts one retry, and adds a `camusdb.retry` event to the driver span of the operation, or to the
  * active span when it is one of the driver's.
+ *
+ * The `error.type` is the `CADBxxxx` code of a `CamusError`, else the error's name. `errorType`
+ * replaces it, for a retry whose reason is not an answer, such as a finalize that timed out.
  */
 export function recordRetry(
   kind: CamusRetryKind,
   error: unknown,
-  details: { database?: string; operationName?: string; operation?: CamusOperation | undefined } = {},
+  details: {
+    database?: string;
+    operationName?: string;
+    operation?: CamusOperation | undefined;
+    errorType?: string;
+  } = {},
 ): void {
   const otel = api();
   if (otel === undefined) return;
 
-  const errorType = CamusError.is(error) ? error.code : errorTypeName(error);
+  const errorType = details.errorType ?? (CamusError.is(error) ? error.code : errorTypeName(error));
 
   if (details.operation !== undefined) {
     details.operation.addRetryEvent(kind, errorType);

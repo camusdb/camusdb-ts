@@ -44,7 +44,7 @@ import type {
   TransportPipelineRequest,
   TransportSqlRequest,
 } from '../transport.js';
-import { hasTransaction } from '../transport.js';
+import { FinalizeTimeoutError, hasTransaction } from '../transport.js';
 import { runSequentialPipeline } from '../sequential-pipeline.js';
 import { announcedFrameVersion, FRAME_ACCEPT_HEADER, FRAME_HEADER, FRAME_VERSION } from './batch-frames.js';
 import type {
@@ -197,16 +197,24 @@ export class GrpcTransport implements CamusTransport, CamusLoginClient {
 
     const request: GrpcSqlRequest = { database, txnHandle: this.buildHandle(txnIdPT, txnIdCounter) };
 
-    return this.withDeadline(timeoutSeconds, signal, async (callSignal) => {
-      if (commit) {
-        const reply = await batcher.enqueueCommit(request, slot, callSignal);
-        this.observeToken(reply.token);
-        return reply.commitTimestamp;
-      }
+    return this.withDeadline(
+      timeoutSeconds,
+      signal,
+      async (callSignal) => {
+        if (commit) {
+          const reply = await batcher.enqueueCommit(request, slot, callSignal);
+          this.observeToken(reply.token);
+          return reply.commitTimestamp;
+        }
 
-      await batcher.enqueueRollback(request, slot, callSignal);
-      return undefined;
-    });
+        await batcher.enqueueRollback(request, slot, callSignal);
+        return undefined;
+      },
+      // A finalize that got no answer has an unknown outcome, not a failure. The error is not a
+      // `CamusError`, so the batcher keeps the transaction on its stream, and the caller's resend on
+      // the same handle finds it.
+      () => new FinalizeTimeoutError(commit, endpoint, timeoutSeconds),
+    );
   }
 
   // ─── Statements ───────────────────────────────────────────────────────────
@@ -1137,20 +1145,23 @@ export class GrpcTransport implements CamusTransport, CamusLoginClient {
   /**
    * Runs one operation under a deadline linked to the caller's own cancellation, so a wedged
    * stream cannot hang a caller forever.
+   *
+   * `deadlineError` makes the error the operation fails with when the deadline passes. By default it
+   * is a `CamusError` with the generic code. The caller's own cancellation keeps its own reason.
    */
   private async withDeadline<T>(
     timeoutSeconds: number,
     signal: AbortSignal | undefined,
     operation: (signal: AbortSignal | undefined) => Promise<T>,
+    deadlineError: () => Error = () =>
+      new CamusError(CamusErrorCode.Generic, `The request timed out after ${String(timeoutSeconds)}s.`),
   ): Promise<T> {
     if (timeoutSeconds <= 0) return operation(signal);
 
     const controller = new AbortController();
 
     const timer = setTimeout(() => {
-      controller.abort(
-        new CamusError(CamusErrorCode.Generic, `The request timed out after ${String(timeoutSeconds)}s.`),
-      );
+      controller.abort(deadlineError());
     }, timeoutSeconds * 1000);
 
     timer.unref?.();

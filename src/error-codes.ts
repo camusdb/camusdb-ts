@@ -51,8 +51,18 @@ export const CamusErrorCode = {
   DatabaseAlreadyExists: 'CADB0012',
 
   /**
+   * A commit or rollback of the same transaction is still running on the server, which refuses a
+   * second one meanwhile. The driver waits and sends its finalize again when an earlier attempt got
+   * no answer in time.
+   */
+  FinalizeInProgress: 'CADB0501',
+
+  /**
    * The commit or rollback outcome is not resolved yet. The transaction is not dead: the same
    * finalize must be re-issued on the same handle, never replayed from `BEGIN`.
+   *
+   * The driver raises it too for a commit or rollback whose answer did not arrive in time and that
+   * a second attempt did not resolve. The transaction can have committed.
    */
   FinalizeUnresolved: 'CADB0509',
 

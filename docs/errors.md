@@ -27,7 +27,8 @@ try {
 | `CADB0000` | A general error. The driver uses it when the server gave no code. |
 | `CADB0001` | The driver did not send the request, because the node did not answer. See [Endpoint pool](connection.md#endpoint-pool). |
 | `CADB0502`, `CADB0504`, `CADB0505` | Retryable conflicts. See [Retries](transactions.md#retries). |
-| `CADB0509` | The commit result is not known yet. See [Unknown commit result](transactions.md#unknown-commit-result). |
+| `CADB0501` | A commit or rollback of the same transaction still runs on the server. After a lost answer, the driver waits for it. See [Unknown commit result](transactions.md#unknown-commit-result). |
+| `CADB0509` | The result of a commit or rollback is not known yet, or its answer did not arrive. See [Unknown commit result](transactions.md#unknown-commit-result). |
 
 Other pages list the codes of their feature.
 
@@ -46,3 +47,5 @@ await client.query('SELECT * FROM robots', undefined, {
 ```
 
 When you cancel, the driver throws the abort error as it is. It does not mark the node as unreachable.
+
+`commit` and `rollback` wait for their answer at least 20 seconds, also when `timeoutSeconds` is lower. When the answer does not arrive, you get `CADB0509`, not a timeout, because the server can still commit. See [Unknown commit result](transactions.md#unknown-commit-result).

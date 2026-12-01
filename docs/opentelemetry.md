@@ -24,7 +24,7 @@ The driver makes one client span for each of these operations:
 
 - A statement: `query` (also `queryOne`, `scalar`, and `nextSequenceValue`), `queryStream`, `execute`, `executeDdl`, `evictCache`, and `evictAllCache`.
 - `insert`.
-- `BEGIN`, `COMMIT`, and `ROLLBACK`. The retries of an unknown commit (`CADB0509`) are `camusdb.retry` events on one `COMMIT` span.
+- `BEGIN`, `COMMIT`, and `ROLLBACK`. The retries of an unknown commit (`CADB0509`, or an answer that did not arrive) are `camusdb.retry` events on one `COMMIT` span.
 - A pipeline send, as a `BATCH` span with `db.operation.batch.size` and `camusdb.pipeline.commit`.
 
 The span name is the `db.query.summary`, for example `SELECT orders customers`. When the statement names no table, and for `BEGIN`, `COMMIT`, `ROLLBACK`, and `BATCH`, the name is `{operation} {database}`, for example `SELECT shop`.
@@ -67,7 +67,7 @@ The driver finds tables with a simple scan, not a full parse. It takes the name 
 | Metric | Type | Attributes | Counts |
 | --- | --- | --- | --- |
 | `camusdb.client.auth.logins` | Counter | `camusdb.login.mode`, `error.type` | Each login. The mode is `blocking` (a statement waited), `background` (a renewal), or `explicit` (`login`). |
-| `camusdb.client.operation.retries` | Counter | `camusdb.retry.kind`, `error.type`, `db.namespace`, `db.operation.name` | Each retry. The kind is `finalize` (a commit or rollback after `CADB0509`), `autocommit` (`withRetry`), `transaction` (`client.transaction`), `token_renewal` (after `CADB0516`), or `create_database`. |
+| `camusdb.client.operation.retries` | Counter | `camusdb.retry.kind`, `error.type`, `db.namespace`, `db.operation.name` | Each retry. The kind is `finalize` (a commit or rollback sent again after `CADB0509`, after an answer that did not arrive, with `error.type` `timeout`, or after `CADB0501`), `autocommit` (`withRetry`), `transaction` (`client.transaction`), `token_renewal` (after `CADB0516`), or `create_database`. |
 | `camusdb.client.endpoint.quarantines` | Counter | `server.address`, `server.port` | Each time the driver skips an endpoint for 30 seconds. |
 | `camusdb.client.endpoint.quarantined` | Gauge | `server.address`, `server.port` | `1` while the driver skips the endpoint, else `0`. |
 | `camusdb.client.prepared_statement.lookups` | Counter | `db.namespace`, `camusdb.prepared_statement.result` | Each run of a statement that can be prepared: `hit`, `registered`, or `miss`. |

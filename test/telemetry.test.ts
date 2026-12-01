@@ -2,7 +2,7 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 
 import { context, metrics, ROOT_CONTEXT, trace } from '@opentelemetry/api';
 import type { Context, ContextManager, MeterProvider, Span, TracerProvider } from '@opentelemetry/api';
-import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { CamusTokenProvider } from '../src/auth/token-provider.js';
 import { CamusClient } from '../src/client.js';
@@ -13,6 +13,7 @@ import { withRetry } from '../src/retry.js';
 import { CamusStatementRouter } from '../src/routing/router.js';
 import { CamusError } from '../src/errors.js';
 import { operationName, setTelemetryApi } from '../src/telemetry.js';
+import type { AuthenticatingTransport } from '../src/transport/authenticating-transport.js';
 import { CamusTransportPool } from '../src/transport/transport-pool.js';
 import { FakeCamusServer, respondJson, respondNdjson } from './support/fake-server.js';
 
@@ -493,6 +494,62 @@ describe('spans', () => {
           'db.operation.name': 'COMMIT',
         },
       },
+    ]);
+  });
+
+  it('records a finalize retry after a lost answer as a timeout, and a refused resend by its code', async () => {
+    routes();
+
+    http.on('commit-transaction', async (_request, response, call) => {
+      // The first commit is never answered, the second is refused while the first runs.
+      if (call === 1) {
+        await new Promise<void>((resolve) => response.on('close', () => resolve()));
+        return;
+      }
+
+      if (call === 2) {
+        respondJson(response, 409, { status: 'failed', code: 'CADB0501', message: 'in progress' });
+        return;
+      }
+
+      respondJson(response, 200, { status: 'ok' });
+    });
+
+    const subject = client();
+    const transport = (subject as unknown as { runtime: { transport: AuthenticatingTransport } }).runtime
+      .transport.inner;
+    const finalize = transport.finalizeTransaction.bind(transport);
+
+    // The floor is 20 s. A short deadline loses the held answer at once.
+    const spy = vi.spyOn(transport, 'finalizeTransaction').mockImplementation((...args) => {
+      args[6] = 0.2;
+      return finalize(...args);
+    });
+
+    try {
+      const transaction = await subject.beginTransaction();
+
+      await transaction.commit();
+    } finally {
+      spy.mockRestore();
+    }
+
+    const commits = spans.filter((span) => span.attributes['db.operation.name'] === 'COMMIT');
+
+    expect(commits).toHaveLength(1);
+    expect(commits[0]!.events).toEqual([
+      { name: 'camusdb.retry', attributes: { 'camusdb.retry.kind': 'finalize', 'error.type': 'timeout' } },
+      { name: 'camusdb.retry', attributes: { 'camusdb.retry.kind': 'finalize', 'error.type': 'CADB0501' } },
+    ]);
+    expect(
+      measured('camusdb.client.operation.retries').map((retry) => [
+        retry.attributes['camusdb.retry.kind'],
+        retry.attributes['error.type'],
+        retry.attributes['db.operation.name'],
+      ]),
+    ).toEqual([
+      ['finalize', 'timeout', 'COMMIT'],
+      ['finalize', 'CADB0501', 'COMMIT'],
     ]);
   });
 

@@ -37,7 +37,9 @@ const MAX_CAUSE_DEPTH = 16;
  * `CADB0509` is deliberately **not** retryable here. It says a commit or rollback outcome is not
  * resolved yet, which means the transaction may already be durable — replaying the work from
  * `BEGIN` could apply it twice. The driver resolves that code by re-issuing the same finalize on
- * the same handle, which `CamusTransaction` does on its own.
+ * the same handle, which `CamusTransaction` does on its own. The walk of a `cause` chain stops at a
+ * `CADB0509`: the commit it reports can have landed, so no failure it carries as its cause, such as
+ * a conflict that a resent commit got, makes a replay from `BEGIN` safe.
  */
 export function isRetryable(error: unknown): boolean {
   let current: unknown = error;

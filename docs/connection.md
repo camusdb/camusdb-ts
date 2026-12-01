@@ -21,7 +21,7 @@ A client opens no socket of its own, so it is cheap to make. See [What a client 
 | --- | --- | --- | --- |
 | `endpoint` | `Endpoint` | required | A node URL, or several: an array, or a comma-separated list. See [Endpoint pool](#endpoint-pool). |
 | `database` | `Database` | required for statements | The database that each statement, transaction and pipeline uses. A client without it can still manage databases. See [A client without a database](databases-and-ddl.md#a-client-without-a-database). |
-| `timeoutSeconds` | `Timeout` | `10` | The request timeout in seconds. |
+| `timeoutSeconds` | `Timeout` | `10` | The request timeout in seconds. `commit` and `rollback` wait at least 20 seconds. See [Unknown commit result](transactions.md#unknown-commit-result). |
 | `protocol` | `Protocol` | `rest` | `rest` or `grpc`. See [Transport](transport.md). |
 | `user` | `User` | | The user to log in as. Key aliases: `UserId`, `Uid`, `Username`. See [Authentication](authentication.md). |
 | `password` | `Password` | | The password of `user`. Key alias: `Pwd`. |

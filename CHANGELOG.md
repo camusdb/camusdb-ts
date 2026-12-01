@@ -5,6 +5,36 @@ Every notable change to this package is written here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the version
 numbers follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.16.3] — 2026-12-01
+
+### Fixed
+
+- A `COMMIT` or `ROLLBACK` of an explicit transaction waits for its answer `timeoutSeconds`, but at
+  least 20 seconds (`FINALIZE_TIMEOUT_FLOOR_SECONDS` in `src/transaction.ts`). The server retries a
+  finalize whose outcome is unknown for up to `transaction_finalize_retry_budget_ms` (15 s by default)
+  before it answers. During a failover, the 10 s default timeout gave up first with `CADB0000` "The
+  request timed out after 10s.", while the server decided the commit a few seconds later. The
+  application could not tell a lost commit from a committed one. Statements and pipeline commits keep
+  `timeoutSeconds`.
+- A commit or rollback whose answer does not arrive in time is sent again one time on the same
+  transaction, over REST and gRPC. While the first attempt still runs, the server refuses the copy with
+  `CADB0501`, and the driver waits and sends it again, up to the same ten tries as for `CADB0509`. If
+  the outcome stays unknown, the driver throws `CADB0509` with the last error as `cause`, never the
+  timeout: "The outcome of the COMMIT is not known (…). The transaction can have committed. Send COMMIT
+  again on this transaction, or check whether its writes applied; do not run it again from BEGIN." A
+  caller's own `AbortSignal` still ends the call with its abort error, and without a resend.
+- The rollback of `[Symbol.asyncDispose]` and the rollback of `client.transaction` after the work
+  threw are not sent again after a lost answer. Their errors are still ignored.
+- Over gRPC, a commit that timed out stays on its stream's ledger, so the resend on the same handle
+  finds the stream. Before, the timeout's `CamusError` ended the transaction there.
+
+### Added
+
+- `CamusErrorCode.FinalizeInProgress` (`CADB0501`).
+- A finalize retry after a lost answer is a `camusdb.retry` event and a
+  `camusdb.client.operation.retries` count of kind `finalize`, with `error.type` `timeout`.
+- [Transactions](docs/transactions.md) has a "The commit timeout" section.
+
 ## [0.16.2] — 2026-11-30
 
 ### Changed

@@ -34,6 +34,7 @@ import {
 import type {
   CamusBranchRow,
   CamusTransport,
+  DdlTransportResult,
   NonQueryTransportResult,
   PipelineStatementOutcome,
   PipelineTransportResult,
@@ -44,7 +45,7 @@ import type {
   TransportPipelineRequest,
   TransportSqlRequest,
 } from '../transport.js';
-import { FinalizeTimeoutError, hasTransaction } from '../transport.js';
+import { FinalizeTimeoutError, hasTransaction, warningOf } from '../transport.js';
 import { runSequentialPipeline } from '../sequential-pipeline.js';
 import { announcedFrameVersion, FRAME_ACCEPT_HEADER, FRAME_HEADER, FRAME_VERSION } from './batch-frames.js';
 import type {
@@ -288,6 +289,7 @@ export class GrpcTransport implements CamusTransport, CamusLoginClient {
       return {
         affectedRows: result.affectedRows,
         routing: result.routing,
+        warning: result.warning,
         returning:
           result.returningSchema === undefined
             ? undefined
@@ -505,6 +507,7 @@ export class GrpcTransport implements CamusTransport, CamusLoginClient {
         nonQuery: {
           affectedRows: nonQuery.affectedRows,
           routing: nonQuery.routing,
+          warning: nonQuery.warning,
           returning:
             nonQuery.returningSchema === undefined
               ? undefined
@@ -633,7 +636,7 @@ export class GrpcTransport implements CamusTransport, CamusLoginClient {
 
   // ─── Unary calls ──────────────────────────────────────────────────────────
 
-  async executeDdl(request: TransportSqlRequest): Promise<boolean> {
+  async executeDdl(request: TransportSqlRequest): Promise<DdlTransportResult> {
     const reply = await this.unary<GrpcDdlReply>(
       request.endpoint,
       'sql',
@@ -650,7 +653,7 @@ export class GrpcTransport implements CamusTransport, CamusLoginClient {
     });
 
     // A DDL reply with no error means success; a failure arrives as a gRPC status instead.
-    return true;
+    return { success: true, affectedRows: reply.affectedRows, warning: warningOf(reply.warning) };
   }
 
   async insert(request: TransportInsertRequest): Promise<number> {

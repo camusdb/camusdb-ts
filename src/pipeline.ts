@@ -442,12 +442,13 @@ class QueuedStatement {
       }
 
       if (outcome.nonQuery !== undefined) {
-        const { returning, affectedRows, routing } = outcome.nonQuery;
+        const { returning, affectedRows, routing, warning } = outcome.nonQuery;
 
         this.succeed({
           ...this.mapRows(returning ?? CamusResultSet.EMPTY),
           affectedRows,
           routingAdvice: routing,
+          warning,
         });
         return;
       }
@@ -456,6 +457,7 @@ class QueuedStatement {
         this.succeed({
           affectedRows: outcome.nonQuery.affectedRows,
           routingAdvice: outcome.nonQuery.routing,
+          warning: outcome.nonQuery.warning,
         });
         return;
       }

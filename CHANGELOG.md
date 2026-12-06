@@ -5,6 +5,30 @@ Every notable change to this package is written here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the version
 numbers follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.17.0] — 2026-12-05
+
+### Added
+
+- `ExecuteResult.warning` and `QueryResult.warning` give the warning that the server sent with a
+  statement that succeeded. Today the server sends one for a time-travel copy that copies no rows:
+  `INSERT … SELECT … AS OF SYSTEM TIME` and `CREATE TABLE … AS SELECT … AS OF SYSTEM TIME`. The
+  history at that snapshot can be reclaimed already. `execute`, `call`, `query` over a write or a
+  `CALL`, and the results of a pipeline carry it, over REST (`warning`) and gRPC
+  (`NonQueryReply.warning`, `DdlReply.warning`, also batched). An empty string, which is how proto3
+  sends an unset field, reads as `undefined`. The .NET driver has the same change in 0.19.9 (21fe20c).
+- [Writing data](docs/writing-data.md) has the sections "CREATE TABLE … AS SELECT" and "Warnings".
+
+### Changed
+
+- `execute` of a `CREATE TABLE … AS SELECT` gives the copied rows in `affectedRows`, from
+  `DdlReply.affected_rows` over gRPC and `rows` over REST. Before, `execute` gave 0 for each DDL
+  statement. Other DDL still gives 0, and an older server that sends no count gives 0. The .NET
+  driver has the same change in 0.19.9 (b78347a).
+- `executeDdl` still gives `boolean`. Run the statement with `execute` to read the count or the
+  warning.
+- Internal: `CamusTransport.executeDdl` returns a `DdlTransportResult` (`success`, `affectedRows`,
+  `warning`), not `boolean`.
+
 ## [0.16.6] — 2026-12-05
 
 ### Changed

@@ -328,12 +328,42 @@ describe('executeNonQuery and executeDdl', () => {
     ).toBeUndefined();
   });
 
+  it('reads the warning of a write, and an empty one as none', async () => {
+    const { transport } = unauthenticated();
+
+    server.json('execute-sql-non-query', { status: 'ok', rows: 0, warning: 'read no rows' });
+    expect(
+      (await transport.executeNonQuery(sqlRequest({ sql: 'INSERT INTO a SELECT * FROM b' }))).warning,
+    ).toBe('read no rows');
+
+    server.json('execute-sql-non-query', { status: 'ok', rows: 0, warning: '' });
+    expect(
+      (await transport.executeNonQuery(sqlRequest({ sql: 'INSERT INTO a SELECT * FROM b' }))).warning,
+    ).toBeUndefined();
+  });
+
+  it('reads the row count and the warning of a DDL statement', async () => {
+    server.json('execute-sql-ddl', { status: 'ok', rows: 6, warning: 'read no rows' });
+
+    const { transport } = unauthenticated();
+
+    expect(await transport.executeDdl(sqlRequest({ sql: 'CREATE TABLE a AS SELECT * FROM b' }))).toEqual({
+      success: true,
+      affectedRows: 6,
+      warning: 'read no rows',
+    });
+  });
+
   it('runs a schema statement on the DDL route', async () => {
     server.json('execute-sql-ddl', { status: 'ok' });
 
     const { transport } = unauthenticated();
 
-    expect(await transport.executeDdl(sqlRequest({ sql: 'CREATE TABLE t (id id)' }))).toBe(true);
+    expect(await transport.executeDdl(sqlRequest({ sql: 'CREATE TABLE t (id id)' }))).toEqual({
+      success: true,
+      affectedRows: 0,
+      warning: undefined,
+    });
     expect(server.requestsTo('execute-sql-ddl')[0]!.body).toMatchObject({
       databaseName: 'test',
       sql: 'CREATE TABLE t (id id)',

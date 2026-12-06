@@ -39,6 +39,7 @@ import { RestPreparedStatementCache } from './rest-prepared-cache.js';
 import type {
   CamusBranchRow,
   CamusTransport,
+  DdlTransportResult,
   NonQueryTransportResult,
   PipelineTransportResult,
   PreparedStatementInfo,
@@ -48,7 +49,7 @@ import type {
   TransportPipelineRequest,
   TransportSqlRequest,
 } from './transport.js';
-import { FinalizeTimeoutError, hasTransaction } from './transport.js';
+import { FinalizeTimeoutError, hasTransaction, warningOf } from './transport.js';
 import { runSequentialPipeline } from './sequential-pipeline.js';
 
 /** The `{status, code, message}` envelope every REST route wraps its reply in. */
@@ -56,6 +57,15 @@ interface StatusEnvelope {
   status?: string;
   code?: string;
   message?: string;
+}
+
+/** The answer of `/execute-sql-ddl`. */
+interface DdlResponseBody extends StatusEnvelope {
+  /** The rows that a `CREATE TABLE … AS SELECT` copied. Absent on an older server. */
+  rows?: number;
+
+  /** The warning of a statement that succeeded. See `warningOf`. */
+  warning?: unknown;
 }
 
 /** The answer of `/commit-transaction` and `/rollback-transaction`. Only a commit answer carries
@@ -67,6 +77,9 @@ interface CommitTransactionResponseBody extends StatusEnvelope {
 interface NonQueryResponseBody extends StatusEnvelope {
   rows?: number;
   routing?: unknown;
+
+  /** The warning of a statement that succeeded. See `warningOf`. */
+  warning?: unknown;
 
   /** The output columns of a write with `RETURNING`. Absent without `RETURNING`, and absent when
    * the request set `discardReturningRows`. */
@@ -301,6 +314,7 @@ export class RestTransport implements CamusTransport {
     return {
       affectedRows: asNumber(body.rows),
       routing: routingAdviceFromJson(body),
+      warning: warningOf(body.warning),
       returning: Array.isArray(body.columns)
         ? resultSetFromWire(body.columns, body.returningRows)
         : undefined,
@@ -330,7 +344,7 @@ export class RestTransport implements CamusTransport {
     return asNumber(reply.rows);
   }
 
-  async executeDdl(request: TransportSqlRequest): Promise<boolean> {
+  async executeDdl(request: TransportSqlRequest): Promise<DdlTransportResult> {
     const body: Record<string, unknown> = {
       databaseName: request.database,
       sql: request.sql,
@@ -343,7 +357,7 @@ export class RestTransport implements CamusTransport {
       Object.assign(body, concurrencyFields(request.autocommitOptions));
     }
 
-    const reply = await this.post<StatusEnvelope>(
+    const reply = await this.post<DdlResponseBody>(
       request.endpoint,
       ['execute-sql-ddl'],
       body,
@@ -351,7 +365,11 @@ export class RestTransport implements CamusTransport {
       request.signal,
     );
 
-    return reply.status === 'ok';
+    return {
+      success: reply.status === 'ok',
+      affectedRows: asNumber(reply.rows),
+      warning: warningOf(reply.warning),
+    };
   }
 
   async ping(endpoint: string, timeoutSeconds: number, signal?: AbortSignal): Promise<boolean> {

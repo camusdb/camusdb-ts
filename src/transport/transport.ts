@@ -130,6 +130,9 @@ export interface NonQueryTransportResult {
   readonly affectedRows: number;
   readonly routing?: CamusRoutingAdvice | undefined;
 
+  /** The warning of a statement that succeeded, or `undefined`. See `warningOf`. */
+  readonly warning?: string | undefined;
+
   /**
    * The rows of an `INSERT`, `UPDATE`, or `DELETE` with `RETURNING`, one for each written row. An
    * `INSERT` returns them in insert order. An `UPDATE` (the new row) or a `DELETE` (the deleted row)
@@ -138,6 +141,34 @@ export interface NonQueryTransportResult {
    * no rows.
    */
   readonly returning?: CamusResultSet | undefined;
+}
+
+/** What a DDL statement did. */
+export interface DdlTransportResult {
+  /** True when the server answered `ok`. A failure arrives as an error instead. */
+  readonly success: boolean;
+
+  /**
+   * The rows that the statement wrote: the copied rows of a `CREATE TABLE … AS SELECT`, and 0 for
+   * every other DDL statement. An older server that sends no count gives 0.
+   */
+  readonly affectedRows: number;
+
+  /** The warning of a statement that succeeded, or `undefined`. See `warningOf`. */
+  readonly warning?: string | undefined;
+}
+
+/**
+ * The warning that the server sent with a statement that succeeded, or `undefined` when it sent
+ * none.
+ *
+ * The server sends a warning when a statement succeeded but the caller should look at it twice.
+ * Today that is a time-travel copy that copied no rows: an `INSERT … SELECT … AS OF SYSTEM TIME` or
+ * a `CREATE TABLE … AS SELECT … AS OF SYSTEM TIME`. The history at that snapshot can be reclaimed
+ * already. An empty string, which is how proto3 sends an unset field, reads as no warning.
+ */
+export function warningOf(value: unknown): string | undefined {
+  return typeof value === 'string' && value.length > 0 ? value : undefined;
 }
 
 /** What one pipelined statement produces: a result set, or an affected-row count. */
@@ -348,7 +379,7 @@ export interface CamusTransport {
   insert(request: TransportInsertRequest): Promise<number>;
 
   /** Runs a DDL statement. */
-  executeDdl(request: TransportSqlRequest): Promise<boolean>;
+  executeDdl(request: TransportSqlRequest): Promise<DdlTransportResult>;
 
   /**
    * Registers SQL as a prepared statement and reports the placeholder names in binding order, or

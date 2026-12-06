@@ -10,6 +10,7 @@ import { CamusError } from '../../errors.js';
 import { CamusErrorCode } from '../../error-codes.js';
 import { hlcFromParts, type CamusHlcTimestamp } from '../../hlc.js';
 import { sanitizeErrorText } from '../error-text.js';
+import { warningOf } from '../transport.js';
 import { FRAME_MAX_BYTES, FRAME_MAX_ITEMS, FRAME_PIPELINE_VERSION, frameCost } from './batch-frames.js';
 import { decodeCacheMetadata, decodeRoutingAdvice, fromWire } from './codec.js';
 import type {
@@ -58,6 +59,9 @@ export interface BatchNonQueryResult {
   readonly affectedRows: number;
   readonly token: BatchCausalToken;
   readonly routing: CamusRoutingAdvice | undefined;
+
+  /** The warning of a statement that succeeded, or `undefined`. See `warningOf`. */
+  readonly warning: string | undefined;
 
   /**
    * The output columns of a write with `RETURNING`, or `undefined` for a statement without
@@ -1284,6 +1288,7 @@ export class GrpcBatcher {
             c: fromWire(reply.causalTokenC),
           },
           routing: decodeRoutingAdvice(reply.routing),
+          warning: warningOf(reply.warning),
           // returning_schema is a message field, so "unset" (no RETURNING, or count only) and "set
           // with no rows" (a RETURNING that wrote nothing) stay distinct.
           returningSchema: reply.returningSchema ?? undefined,

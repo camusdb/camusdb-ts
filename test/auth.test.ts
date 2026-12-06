@@ -11,7 +11,7 @@ import {
 } from '../src/auth/token-provider.js';
 import { CamusError } from '../src/errors.js';
 import { AuthenticatingTransport } from '../src/transport/authenticating-transport.js';
-import type { CamusTransport, TransportSqlRequest } from '../src/transport/transport.js';
+import type { CamusTransport, DdlTransportResult, TransportSqlRequest } from '../src/transport/transport.js';
 import { CamusResultSet } from '../src/result-set.js';
 import { CamusProtocol } from '../src/config.js';
 import { FakeCamusServer } from './support/fake-server.js';
@@ -822,7 +822,7 @@ class ScriptedTransport implements CamusTransport {
   executeNonQuery = () => this.run<never>();
   executePipeline = () => this.run<never>();
   insert = () => this.run<number>();
-  executeDdl = () => this.run<boolean>();
+  executeDdl = () => this.run<DdlTransportResult>();
   prepare = () => this.run<never>();
   closePrepared = () => Promise.resolve();
   ping = () => this.run<boolean>();

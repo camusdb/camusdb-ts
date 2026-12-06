@@ -104,3 +104,37 @@ await client.execute(
 - `using` is a reserved word. Put a column or a table with that name in backticks.
 
 Full rules: `docs/common-table-expressions.md` and `docs/update-from-delete-using.md` in the server repository.
+
+## `CREATE TABLE … AS SELECT`
+
+`CREATE TABLE … AS SELECT` creates a table and copies rows into it. The server reports the copied rows. Run the statement with `execute` to read the count:
+
+```ts
+const { affectedRows } = await client.execute(
+  "CREATE TABLE orders_2025 AS SELECT * FROM orders WHERE created_at < '2026-01-01'",
+); // the copied rows
+```
+
+- `execute` gives the copied rows. For every other DDL statement it gives `0`.
+- `executeDdl` gives only whether the statement succeeded.
+- An older server sends no count. Then `affectedRows` is `0`.
+
+## Warnings
+
+The server sends a warning with a statement that succeeded but that you should look at twice. Today it does this for a time-travel copy that copied no rows: an `INSERT … SELECT … AS OF SYSTEM TIME` or a `CREATE TABLE … AS SELECT … AS OF SYSTEM TIME`. The history at that snapshot can be reclaimed already, and then the copy finds nothing.
+
+```ts
+const { affectedRows, warning } = await client.execute(
+  "INSERT INTO orders_archive SELECT * FROM orders AS OF SYSTEM TIME '2026-12-01 00:00:00'",
+);
+
+if (warning !== undefined) console.warn(warning);
+```
+
+These results have `warning`, over REST and gRPC:
+
+- `execute` and `call`, also for a DDL statement.
+- `query`, `queryOne` and `scalar` over an `INSERT`, `UPDATE` or `DELETE` with `RETURNING`, or over a `CALL`. `warning` is always `undefined` for a read.
+- The `execute`, `call` and `query` results of a pipeline.
+
+`warning` is `undefined` when the server sends none. `executeDdl` and `queryStream` do not give the warning. Run the statement with `execute` or `query` to read it.

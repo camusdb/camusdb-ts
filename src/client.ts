@@ -43,7 +43,12 @@ import {
 import type { CamusOperation } from './telemetry.js';
 import { CamusRetryKind, operationName, recordRetry, startOperation, traced } from './telemetry.js';
 import { CamusTransaction } from './transaction.js';
-import type { CamusBranchRow, NonQueryTransportResult, TransportSqlRequest } from './transport/transport.js';
+import type {
+  CamusBranchRow,
+  DdlTransportResult,
+  NonQueryTransportResult,
+  TransportSqlRequest,
+} from './transport/transport.js';
 import type { Int64Mode, JsonbMode } from './values/decode.js';
 import type { Parameters } from './values/encode.js';
 import { encodeParameters } from './values/encode.js';
@@ -93,6 +98,12 @@ export interface QueryResult<T> {
    */
   readonly affectedRows?: number | undefined;
 
+  /**
+   * The warning that the server sent with the `INSERT`, `UPDATE`, `DELETE` or `CALL` that `query`
+   * ran, or `undefined`. It is always `undefined` for a read. See `ExecuteResult.warning`.
+   */
+  readonly warning?: string | undefined;
+
   /** How a cache-hinted `SELECT` resolved, or `undefined` when the statement carried no hint. */
   readonly cacheMetadata?: CamusCacheMetadata | undefined;
 
@@ -105,10 +116,24 @@ export interface QueryResult<T> {
 
 /** What a write statement did. */
 export interface ExecuteResult {
+  /**
+   * The rows that the statement wrote. For a DDL statement it is the copied rows of a
+   * `CREATE TABLE … AS SELECT`, and 0 for every other DDL statement.
+   */
   readonly affectedRows: number;
 
   /** See `QueryResult.routingAdvice`. */
   readonly routingAdvice?: CamusRoutingAdvice | undefined;
+
+  /**
+   * The warning that the server sent with a statement that succeeded, or `undefined`.
+   *
+   * The server sends one when a statement succeeded but you should look at it twice. Today that is
+   * a time-travel copy that copied no rows: an `INSERT … SELECT … AS OF SYSTEM TIME` or a
+   * `CREATE TABLE … AS SELECT … AS OF SYSTEM TIME`. The history at that snapshot can be reclaimed
+   * already, and then the copy finds nothing.
+   */
+  readonly warning?: string | undefined;
 }
 
 /** How `client.transaction` runs and retries a unit of work. */
@@ -472,7 +497,11 @@ export class CamusClient implements AsyncDisposable {
    * );
    * ```
    *
-   * A DDL statement is accepted here too and is sent to the DDL route, where it reports zero rows.
+   * A DDL statement is accepted here too and is sent to the DDL route. It reports the rows that a
+   * `CREATE TABLE … AS SELECT` copied, and zero rows for every other DDL statement.
+   *
+   * `warning` carries the warning that the server sent with the statement, if any. See
+   * `ExecuteResult.warning`.
    *
    * For an `INSERT`, `UPDATE`, or `DELETE` with a `RETURNING` list, this reports the written-row
    * count and the server does not send the rows. The server still checks the `RETURNING` list and the `SELECT` privilege that it needs.
@@ -484,8 +513,9 @@ export class CamusClient implements AsyncDisposable {
     options: AutocommitStatementOptions = {},
   ): Promise<ExecuteResult> {
     if (isDdlStatement(sql)) {
-      await this.executeDdl(sql, options);
-      return { affectedRows: 0 };
+      const result = await this.executeDdlResult(sql, options);
+
+      return { affectedRows: result.affectedRows, warning: result.warning };
     }
 
     return this.executeNonQuery(sql, parameters, options);
@@ -524,8 +554,16 @@ export class CamusClient implements AsyncDisposable {
    * `TRUNCATE` is refused inside an explicit transaction. It commits a replicated schema entry that
    * a rollback cannot undo, so the server refuses it rather than promise a rollback it cannot
    * deliver, and the driver refuses it before the round trip.
+   *
+   * It reports only whether the statement succeeded. To read the rows that a
+   * `CREATE TABLE … AS SELECT` copied, or the warning of the server, run the statement with
+   * `execute`.
    */
-  executeDdl(sql: string, options: AutocommitStatementOptions = {}): Promise<boolean> {
+  async executeDdl(sql: string, options: AutocommitStatementOptions = {}): Promise<boolean> {
+    return (await this.executeDdlResult(sql, options)).success;
+  }
+
+  private executeDdlResult(sql: string, options: AutocommitStatementOptions): Promise<DdlTransportResult> {
     return traced(this.runtime, { operationName: operationName(sql), queryText: sql }, (operation) =>
       this.runDdl(sql, options, operation),
     );
@@ -535,7 +573,7 @@ export class CamusClient implements AsyncDisposable {
     sql: string,
     options: AutocommitStatementOptions,
     operation: CamusOperation | undefined,
-  ): Promise<boolean> {
+  ): Promise<DdlTransportResult> {
     const transaction = options.transaction;
 
     if (transaction !== undefined && runsInOwnTransaction(sql)) {
@@ -1092,7 +1130,7 @@ export class CamusClient implements AsyncDisposable {
     return traced(this.runtime, { operationName: operationName(sql), queryText: sql }, async (operation) => {
       const result = await this.executeNonQueryCore(sql, parameters, options, true, operation);
 
-      return { affectedRows: result.affectedRows, routingAdvice: result.routing };
+      return { affectedRows: result.affectedRows, routingAdvice: result.routing, warning: result.warning };
     });
   }
 
@@ -1119,6 +1157,7 @@ export class CamusClient implements AsyncDisposable {
       rowCount: resultSet.rowCount,
       affectedRows: result.affectedRows,
       routingAdvice: result.routing,
+      warning: result.warning,
     };
   }
 

@@ -17,6 +17,7 @@ import { CamusRetryKind, recordRetry } from '../telemetry.js';
 import type {
   CamusBranchRow,
   CamusTransport,
+  DdlTransportResult,
   NonQueryTransportResult,
   PipelineTransportResult,
   PreparedStatementInfo,
@@ -123,7 +124,7 @@ export class AuthenticatingTransport implements CamusTransport {
     return this.run(() => this.inner.insert(request));
   }
 
-  executeDdl(request: TransportSqlRequest): Promise<boolean> {
+  executeDdl(request: TransportSqlRequest): Promise<DdlTransportResult> {
     return this.run(() => this.inner.executeDdl(request));
   }
 

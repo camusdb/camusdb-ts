@@ -54,7 +54,7 @@ Version 0.16.1 also refused each SQL statement on such a client. From 0.16.4, th
 
 ## Schema statements (DDL)
 
-The driver sends DDL to the DDL route of the server. `execute` and `executeDdl` both do this, and both report 0 rows.
+The driver sends DDL to the DDL route of the server. `execute` and `executeDdl` both do this. `execute` gives the rows that a `CREATE TABLE … AS SELECT` copied, and 0 rows for every other DDL statement, with the warning of the server. `executeDdl` gives only whether the statement succeeded. See [CREATE TABLE … AS SELECT](writing-data.md#create-table--as-select).
 
 ```ts
 await client.executeDdl('CREATE TABLE robots (id ID PRIMARY KEY, name STRING NOT NULL)');

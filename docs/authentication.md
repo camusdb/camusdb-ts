@@ -43,8 +43,9 @@ The driver sends this token as it is, and never renews it. When the server refus
 ## How the driver manages the token
 
 - **One login for all clients.** Clients with the same user and the same deployment share one token. A login is slow on the server, and the server limits the logins of each account.
-- **Renewal in the background.** At 80% of the token lifetime, the driver logs in again in the background. Statements continue with the current token.
+- **Renewal in the background.** At 80% of the token lifetime, a timer in the driver logs in again in the background, also when no statement arrives. Statements continue with the current token. The timer does not keep the Node.js process alive.
 - **When a statement waits.** A statement waits for a login only when there is no token, or when the token is at 95% of its lifetime.
+- **Idle apps.** The timer renews a token only if a statement used it. If no statement uses a token before its renewal point, the driver lets it expire, and the next statement waits for a login. With the server default of 15 minutes, a gap of up to about 14 minutes between statements never makes a statement wait. A longer gap can.
 - **Failed renewal.** The driver tries a failed background renewal again after 5 seconds.
 - **No lifetime from the server.** The driver uses `tokenLifetimeSeconds`, and renews at 80% of it.
 - **Lifetime limit.** The driver uses a lifetime of 24 hours at most, whatever the server reports.

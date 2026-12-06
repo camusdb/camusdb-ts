@@ -40,6 +40,29 @@ export const MAX_REPORTED_TOKEN_LIFETIME_MS = 24 * 60 * 60 * 1000;
  */
 export const BACKGROUND_RENEWAL_RETRY_DELAY_MS = 5000;
 
+/** The longest delay that `setTimeout` accepts. A longer one fires at once. */
+const MAX_TIMER_DELAY_MS = 2_147_483_647;
+
+/**
+ * How the provider sets and clears its renewal timer. The default uses `setTimeout`, and the timer
+ * does not keep the process alive. Tests replace it to fire the timer by hand.
+ */
+export interface CamusRenewalTimers {
+  set(callback: () => void, delayMs: number): unknown;
+  clear(handle: unknown): void;
+}
+
+const NODE_TIMERS: CamusRenewalTimers = {
+  set(callback, delayMs) {
+    const timer = setTimeout(callback, delayMs);
+    timer.unref?.();
+    return timer;
+  },
+  clear(handle) {
+    clearTimeout(handle as ReturnType<typeof setTimeout>);
+  },
+};
+
 /**
  * The waits, in milliseconds, before each new attempt of a login that the server refused as busy
  * (`CADB0518`). The server refuses a login rather than queue it when every key-derivation slot is
@@ -64,12 +87,16 @@ export const DEFAULT_BUSY_LOGIN_RETRY_DELAYS_MS: readonly number[] = [250, 750, 
  * **Single flight.** Concurrent callers that find no usable token await one promise; the winner
  * logs in and the rest observe its result instead of issuing their own login.
  *
- * **Renewal.** The login reply reports how long the token is good for. At 80% of that the provider
- * starts one login in the background and keeps handing out the current token, so no statement waits
- * for a login it does not need yet. A statement waits only when there is no token, or when the token
- * reached 95% of its lifetime before a renewal succeeded. Against a server that predates the field
- * it falls back to its own conservative lifetime: it renews at 80% of that, and never sends a token
- * past it. That proactive renewal is the primary path. `invalidate`, driven by a `CADB0516` from
+ * **Renewal.** The login reply reports how long the token is good for. At 80% of that a timer
+ * starts one login in the background, and the provider keeps handing out the current token, so no
+ * statement waits for a login it does not need yet. A statement waits only when there is no token,
+ * or when the token reached 95% of its lifetime before a renewal succeeded. The timer renews only a
+ * token that served a statement: a provider that is idle for a whole renewal interval lets its token
+ * expire, so a process does not keep logging in for a database it stopped using, and its next
+ * statement waits for one login. A statement that finds the token past its renewal point also
+ * starts the renewal, in case the timer is late. Against a server that predates the field it falls
+ * back to its own conservative lifetime: it renews at 80% of that, and never sends a token past it.
+ * That proactive renewal is the primary path. `invalidate`, driven by a `CADB0516` from
  * a real request, is the backstop for what a clock cannot predict: a rotated password, a dropped
  * user, a logout from elsewhere, or a server whose token lifetime is shorter than the fallback.
  *
@@ -135,6 +162,19 @@ export class CamusTokenProvider {
   /** No background renewal starts before this time, after a failed one. */
   private renewalRetryAfter = 0;
 
+  /**
+   * True when a statement took the token after the last login that published one. The renewal
+   * timer renews only then, so an idle provider stops logging in.
+   */
+  private usedSinceLogin = false;
+
+  /**
+   * Fires at the renewal point of the current token, or after the retry delay when a renewal
+   * failed. Each login that publishes a token sets it again. Its callback holds the provider only by
+   * a weak reference, so a timer that has not fired does not keep an unshared provider alive.
+   */
+  private renewalTimer: unknown;
+
   private readonly resolveLoginClient: () => CamusLoginClient | Promise<CamusLoginClient>;
 
   private readonly resolveEndpoint: () => string;
@@ -157,6 +197,9 @@ export class CamusTokenProvider {
 
   /** @internal Test hook: the waits this provider uses; see `DEFAULT_BUSY_LOGIN_RETRY_DELAYS_MS`. */
   busyLoginRetryDelaysMs: readonly number[] = DEFAULT_BUSY_LOGIN_RETRY_DELAYS_MS;
+
+  /** @internal Test hook: how this provider sets its renewal timer. */
+  timers: CamusRenewalTimers = NODE_TIMERS;
 
   constructor(init: {
     credentials: CamusCredentials;
@@ -214,8 +257,10 @@ export class CamusTokenProvider {
     const cached = this.tryGetCached();
 
     if (cached !== undefined) {
+      // The timer is the primary path. This one covers a timer that is late.
       if (this.clock() >= this.renewAfter && this.canRenew) this.startBackgroundRenewal();
 
+      this.usedSinceLogin = true;
       return cached;
     }
 
@@ -225,7 +270,11 @@ export class CamusTokenProvider {
     // includes a background renewal that is still in flight when the token expires.
     this.inFlight ??= this.startLogin(CamusLoginMode.Blocking, signal);
 
-    return this.inFlight;
+    const token = await this.inFlight;
+
+    // The login cleared the mark when it published the token. This caller uses it.
+    this.usedSinceLogin = true;
+    return token;
   }
 
   /**
@@ -260,7 +309,10 @@ export class CamusTokenProvider {
     this.generation++;
     this.inFlight = undefined;
 
-    return this.startLogin(CamusLoginMode.Explicit, signal);
+    const token = await this.startLogin(CamusLoginMode.Explicit, signal);
+
+    this.usedSinceLogin = true;
+    return token;
   }
 
   /**
@@ -302,12 +354,56 @@ export class CamusTokenProvider {
     // that started it, and its HTTP span would show as part of a request that did not wait for it.
     const pending = runDetached(() => this.startLogin(CamusLoginMode.Background, undefined));
 
-    // The old token is still valid, so nothing has failed yet: statements keep sending it, and a
-    // later statement tries again after the delay. If the token expires first, the next statement
-    // logs in itself and surfaces the error. A statement that joined this flight gets the error.
+    // The old token is still valid, so nothing has failed yet: statements keep sending it, and the
+    // timer or a later statement tries again after the delay. If the token expires first, the next
+    // statement logs in itself and surfaces the error. A statement that joined this flight gets the
+    // error.
     pending.catch(() => {
       this.renewalRetryAfter = this.clock() + BACKGROUND_RENEWAL_RETRY_DELAY_MS;
+      this.scheduleRenewal(BACKGROUND_RENEWAL_RETRY_DELAY_MS);
     });
+  }
+
+  /**
+   * Sets the renewal timer to fire once after `delayMs`, and clears the one before it.
+   *
+   * The timer is set outside the caller's trace context: the first one is set inside the statement
+   * that waited for the first login, and must not carry that statement's trace.
+   */
+  private scheduleRenewal(delayMs: number): void {
+    if (this.renewalTimer !== undefined) this.timers.clear(this.renewalTimer);
+
+    const provider = new WeakRef(this);
+    const wait = Math.min(Math.max(0, delayMs), MAX_TIMER_DELAY_MS);
+
+    this.renewalTimer = runDetached(() => this.timers.set(() => provider.deref()?.renewOnTimer(), wait));
+  }
+
+  /**
+   * Starts the background renewal of the current token when the timer fires. It does nothing when
+   * there is no token to renew (a logout or an invalidation discarded it), when the token already
+   * expired (the next statement logs in itself), or when no statement took the token since it was
+   * minted (the provider is idle, and the token is left to expire). A timer that fires before the
+   * renewal point, or inside the retry delay, is set again for the time that is left.
+   */
+  private renewOnTimer(): void {
+    this.renewalTimer = undefined;
+
+    if (this.token === undefined || !this.canRenew) return;
+    if (!this.usedSinceLogin) return;
+
+    const now = this.clock();
+
+    if (now >= this.expiresAt) return;
+
+    const due = Math.max(this.renewAfter, this.renewalRetryAfter);
+
+    if (now < due) {
+      this.scheduleRenewal(due - now);
+      return;
+    }
+
+    this.startBackgroundRenewal();
   }
 
   /**
@@ -401,6 +497,10 @@ export class CamusTokenProvider {
       this.token = minted.token;
       this.renewAfter = requestedAt + renewAfterMs;
       this.expiresAt = requestedAt + expiresAfterMs;
+
+      // The new token has served no statement yet. A caller that waited for this login marks it.
+      this.usedSinceLogin = false;
+      this.scheduleRenewal(this.renewAfter - this.clock());
     }
 
     return minted.token;

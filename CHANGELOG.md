@@ -5,6 +5,25 @@ Every notable change to this package is written here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the version
 numbers follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.16.6] — 2026-12-05
+
+### Changed
+
+- A timer renews the token at 80% of its lifetime, also when no statement arrives. Before, the
+  background renewal started only when a statement arrived between 80% and 95% of the lifetime: a
+  135-second window with the server default of 15 minutes. When no statement arrived in that window,
+  the token expired, and the next statement waited for a blocking login (PBKDF2, 0.5 to 2 seconds).
+  The .NET driver has the same change in 0.19.5 (323d610).
+- The timer renews a token only if a statement used it. A provider that is idle for a whole renewal
+  interval lets its token expire, so a process does not keep logging in for a database that it
+  stopped using. With the server default, a gap of up to about 14 minutes between statements never
+  makes a statement wait.
+- After a failed background renewal, the timer tries again after 5 seconds. A statement that finds
+  the token past its renewal point still starts the renewal, in case the timer is late.
+- The timer does not keep the process alive (`unref`), it carries no trace context, and its callback
+  holds the token provider only by a weak reference. A renewal point beyond the longest `setTimeout`
+  delay (about 24.8 days) is reached in steps.
+
 ## [0.16.5] — 2026-12-05
 
 ### Fixed

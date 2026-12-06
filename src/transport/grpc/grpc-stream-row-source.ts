@@ -64,6 +64,9 @@ export class GrpcStreamRowSource implements CamusRowSource {
 
   private types: readonly ColumnType[] = [];
 
+  /** The column types as the server sent them. See `readResultSchema`. */
+  private wireTypes: readonly number[] = [];
+
   private readonly call: GrpcServerStreamCall<GrpcQueryStreamMessage>;
 
   private readonly messages: AsyncIterator<GrpcQueryStreamMessage>;
@@ -132,10 +135,11 @@ export class GrpcStreamRowSource implements CamusRowSource {
         );
       }
 
-      const { names, types } = readResultSchema(first.schema);
+      const { names, types, wireTypes } = readResultSchema(first.schema);
 
       source.names = names;
       source.types = types;
+      source.wireTypes = wireTypes;
 
       return source;
     } catch (error) {
@@ -272,13 +276,13 @@ export class GrpcStreamRowSource implements CamusRowSource {
   }
 
   private decode(row: GrpcResultRow | undefined): ColumnValue[] {
-    const types = this.types;
+    const wireTypes = this.wireTypes;
     const values = row?.values ?? [];
-    const cells: ColumnValue[] = new Array<ColumnValue>(types.length).fill(NULL_VALUE);
+    const cells: ColumnValue[] = new Array<ColumnValue>(wireTypes.length).fill(NULL_VALUE);
     const limit = Math.min(cells.length, values.length);
 
     // A row shorter than the schema reads as null in the missing columns, as on the buffered path.
-    for (let c = 0; c < limit; c++) cells[c] = decodeCell(values[c]!, types[c]!);
+    for (let c = 0; c < limit; c++) cells[c] = decodeCell(values[c]!, wireTypes[c]!);
 
     return cells;
   }

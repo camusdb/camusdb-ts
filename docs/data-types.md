@@ -18,6 +18,22 @@ The JavaScript value of each column type, and the rules for the types that JavaS
 | `Jsonb` | The parsed document, or its JSON text. See [JSONB](#jsonb). |
 | `Array` | An array of the values above |
 
+### A type newer than the driver
+
+A server can have a column type that this driver does not know. Over gRPC, each value has a field for its type. From 0.16.5, a value of a type that the driver does not know throws `CADB0000` when the driver reads the row:
+
+```
+The server sent a gRPC value of column type 14, which camusdb 0.16.5 does not know. The column has a type that is newer than this client. Update camusdb to read it.
+```
+
+- A `NULL` in such a column reads as `null`, because the server sends it as a typed `NULL`.
+- The column type in `columns` is `Null`.
+- Update camusdb to a version that knows the type.
+
+Up to 0.16.4, the driver read such a value as `null` with no error. A tool on an old driver, such as a dump, lost the values of a newer type that way.
+
+Over REST, the driver reads a value of a type that it does not know by its JSON form, with no error. The value can then have the wrong type. Use gRPC, or check the column types with `SHOW COLUMNS`, when a wrong type is a problem.
+
 ## Floats
 
 - A `Float32` value is the single-precision value that the server stored.

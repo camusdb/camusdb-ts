@@ -10,6 +10,7 @@ import { createRequire } from 'node:module';
 import { CamusQueryTextMode } from './config.js';
 import { CamusEndpointPool } from './endpoint-pool.js';
 import { CamusError } from './errors.js';
+import { packageVersion } from './package-version.js';
 import { CamusPreparedStatementPolicy } from './prepared/policy.js';
 import { querySummary, queryTables, sanitizeQueryText, truncateQueryText } from './query-text.js';
 import { skipLeadingWith } from './sql-syntax.js';
@@ -148,8 +149,6 @@ export interface OtelApi {
 /** `undefined` until the first try, `null` when the package is not installed. */
 let loadedApi: OtelApi | null | undefined;
 
-let packageVersion: string | undefined;
-
 /**
  * The API, or `undefined` when the package is not installed.
  *
@@ -165,12 +164,6 @@ function api(): OtelApi | undefined {
       loadedApi = require('@opentelemetry/api') as OtelApi;
     } catch {
       loadedApi = null;
-    }
-
-    try {
-      packageVersion = (require('../package.json') as { version?: string }).version;
-    } catch {
-      packageVersion = undefined;
     }
   }
 
@@ -192,7 +185,7 @@ let tracer: { readonly api: OtelApi; readonly tracer: OtelTracer } | undefined;
 /** The global tracer. The API hands out a proxy, so a provider registered later still gets the spans. */
 function tracerFor(otel: OtelApi): OtelTracer {
   if (tracer?.api !== otel)
-    tracer = { api: otel, tracer: otel.trace.getTracer(CAMUS_TELEMETRY_NAME, packageVersion) };
+    tracer = { api: otel, tracer: otel.trace.getTracer(CAMUS_TELEMETRY_NAME, packageVersion()) };
 
   return tracer.tracer;
 }
@@ -222,7 +215,7 @@ function instrumentsFor(otel: OtelApi): Instruments {
 
   if (instruments?.api === otel && instruments.provider === provider) return instruments;
 
-  const meter = otel.metrics.getMeter(CAMUS_TELEMETRY_NAME, packageVersion);
+  const meter = otel.metrics.getMeter(CAMUS_TELEMETRY_NAME, packageVersion());
 
   const quarantined = meter.createObservableGauge('camusdb.client.endpoint.quarantined', {
     unit: '{endpoint}',

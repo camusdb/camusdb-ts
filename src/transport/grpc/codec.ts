@@ -12,6 +12,7 @@ import type { ColumnValue } from '../../column-value.js';
 import { NULL_VALUE } from '../../column-value.js';
 import { CamusError } from '../../errors.js';
 import { CamusErrorCode } from '../../error-codes.js';
+import { packageVersion } from '../../package-version.js';
 import { CamusResultSet } from '../../result-set.js';
 import type { CamusRoutingAdvice } from '../../routing/advice.js';
 import { makeRoutingAdvice } from '../../routing/advice.js';
@@ -96,9 +97,32 @@ export function encodeValue(value: ColumnValue): GrpcValue {
  * branch is inferred from which field is present when `kind` is absent. Only a `oneof` branch that
  * was actually set is ever present on a decoded message, so the inference cannot pick the wrong
  * one.
+ *
+ * `declaredType` is the type that the schema gives for the column (or the element type of the
+ * array), as the wire number. A message with no branch set reads as NULL, except in a column of a
+ * type that this driver does not know: see `unknownValueError`.
+ *
+ * @throws CamusError `CADB0000` for a value of a type that this driver does not know.
  */
-export function decodeValue(value: GrpcValue): ColumnValue {
-  switch (value.kind ?? valueKindOf(value)) {
+export function decodeValue(value: GrpcValue, declaredType?: number): ColumnValue {
+  const kind = value.kind ?? valueKindOf(value);
+
+  switch (kind) {
+    // A message with no branch set. The server sends a typed NULL (`nullValue`) for NULL, but an
+    // empty message has always read as NULL, so it still does. protobufjs drops a field that is not
+    // in this driver's proto, so a value of a newer type also arrives here, as an empty message.
+    // Only the schema tells the two apart: the newer type is a `ColumnType` that the driver does
+    // not know.
+    case undefined:
+      if (declaredType !== undefined && !isColumnType(declaredType)) {
+        throw unknownValueError(`column type ${String(declaredType)}`);
+      }
+
+      return NULL_VALUE;
+
+    case 'nullValue':
+      return NULL_VALUE;
+
     case 'idValue':
       return { type: ColumnType.Id, strValue: value.idValue ?? '' };
 
@@ -140,8 +164,26 @@ export function decodeValue(value: GrpcValue): ColumnValue {
       return decodeArray(value.arrayValue);
 
     default:
-      return NULL_VALUE;
+      throw unknownValueError(`field '${String(kind)}'`);
   }
+}
+
+/**
+ * The error for a value that this driver cannot decode.
+ *
+ * Up to 0.16.4, such a value read as NULL with no error. A tool such as a dump then wrote NULL for
+ * each value of a type that is newer than the driver, and the data was lost on the load. The .NET
+ * driver throws the same error from 0.19.9.
+ */
+function unknownValueError(what: string): CamusError {
+  const version = packageVersion();
+  const driver = version === undefined ? 'this version of camusdb' : `camusdb ${version}`;
+
+  return new CamusError(
+    CamusErrorCode.Generic,
+    `The server sent a gRPC value of ${what}, which ${driver} does not know. The column has a type ` +
+      'that is newer than this client. Update camusdb to read it.',
+  );
 }
 
 /** Which branch of a `Value` is set, for a message that carries no discriminator. */
@@ -175,7 +217,7 @@ export function buildResultSet(
   schema: GrpcResultSchema | undefined,
   rows: readonly GrpcResultRow[],
 ): CamusResultSet {
-  const { names, types } = readResultSchema(schema);
+  const { names, types, wireTypes } = readResultSchema(schema);
   const columnCount = types.length;
 
   const cells: ColumnValue[] = new Array<ColumnValue>(rows.length * columnCount).fill(NULL_VALUE);
@@ -186,37 +228,47 @@ export function buildResultSet(
     const limit = Math.min(columnCount, values.length);
 
     for (let c = 0; c < limit; c++) {
-      cells[base + c] = decodeCell(values[c]!, types[c]!);
+      cells[base + c] = decodeCell(values[c]!, wireTypes[c]!);
     }
   }
 
   return new CamusResultSet(names, types, cells, rows.length);
 }
 
-/** The column names and types of a schema message. A type this driver does not know reads as `Null`. */
+/**
+ * The column names and types of a schema message. A type this driver does not know reads as `Null`
+ * in `types`. `wireTypes` keeps the number that the server sent, for `decodeCell`.
+ */
 export function readResultSchema(schema: GrpcResultSchema | undefined): {
   names: string[];
   types: ColumnType[];
+  wireTypes: number[];
 } {
   const columns = schema?.columns ?? [];
   const columnCount = columns.length;
 
   const names: string[] = new Array<string>(columnCount);
   const types: ColumnType[] = new Array<ColumnType>(columnCount);
+  const wireTypes: number[] = new Array<number>(columnCount);
 
   for (let i = 0; i < columnCount; i++) {
     const column = columns[i]!;
     names[i] = column.name;
     types[i] = isColumnType(column.type) ? column.type : ColumnType.Null;
+    wireTypes[i] = column.type;
   }
 
-  return { names, types };
+  return { names, types, wireTypes };
 }
 
-/** One cell of a row, read against the type its schema declares for the column. */
-export function decodeCell(value: GrpcValue, type: ColumnType): ColumnValue {
-  const cell = decodeValue(value);
-  return type === ColumnType.Numeric ? asNumericCell(cell) : cell;
+/**
+ * One cell of a row, read against the type its schema declares for the column, as the wire number.
+ *
+ * @throws CamusError `CADB0000` for a value of a type that this driver does not know.
+ */
+export function decodeCell(value: GrpcValue, wireType: number): ColumnValue {
+  const cell = decodeValue(value, wireType);
+  return wireType === ColumnType.Numeric ? asNumericCell(cell) : cell;
 }
 
 /**
@@ -317,7 +369,7 @@ function decodeArray(array: GrpcArrayValue | undefined): ColumnValue {
 
   return {
     type: ColumnType.Array,
-    arrayValues: (array?.items ?? []).map(decodeValue),
+    arrayValues: (array?.items ?? []).map((item) => decodeValue(item, elementType)),
     arrayElementType: isColumnType(elementType) ? elementType : ColumnType.Null,
   };
 }

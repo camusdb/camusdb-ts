@@ -5,6 +5,26 @@ Every notable change to this package is written here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the version
 numbers follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.16.5] — 2026-12-05
+
+### Fixed
+
+- Over gRPC, a value of a column type that this driver does not know throws `CADB0000` when the row is
+  read: "The server sent a gRPC value of column type 14, which camusdb 0.16.5 does not know. The column
+  has a type that is newer than this client. Update camusdb to read it." Up to 0.16.4, such a value
+  read as `null` with no error, so a tool on an old driver, such as a dump, lost the data. The .NET
+  driver has the same fix in 0.19.9 (333a971).
+- protobufjs drops a field that is not in the driver's proto, so the value arrives as an empty
+  message. The driver uses the column type of the schema (or the element type of an array) to tell it
+  apart from an empty `Value`, which still reads as `null` in a column of a known type. A typed `NULL`
+  in a column of a newer type reads as `null`.
+- A `Value` kind that the codec does not handle throws the same error. Before, it read as `null`.
+
+### Changed
+
+- REST is not changed: it reads a value of an unknown type by its JSON form. See "A type newer than
+  the driver" in [Data types](docs/data-types.md).
+
 ## [0.16.4] — 2026-12-05
 
 ### Fixed

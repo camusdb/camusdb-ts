@@ -27,12 +27,12 @@ The driver makes one client span for each of these operations:
 - `BEGIN`, `COMMIT`, and `ROLLBACK`. The retries of an unknown commit (`CADB0509`, or an answer that did not arrive) are `camusdb.retry` events on one `COMMIT` span.
 - A pipeline send, as a `BATCH` span with `db.operation.batch.size` and `camusdb.pipeline.commit`.
 
-The span name is the `db.query.summary`, for example `SELECT orders customers`. When the statement names no table, and for `BEGIN`, `COMMIT`, `ROLLBACK`, and `BATCH`, the name is `{operation} {database}`, for example `SELECT shop`.
+The span name is the `db.query.summary`, for example `SELECT orders customers`. When the statement names no table, and for `BEGIN`, `COMMIT`, `ROLLBACK`, and `BATCH`, the name is `{operation} {database}`, for example `SELECT shop`. On a client without a database, the name is `{operation}`, for example `SHOW`.
 
 | Attribute | Value |
 | --- | --- |
 | `db.system.name` | `camusdb` |
-| `db.namespace` | The database of the client. |
+| `db.namespace` | The database of the client. A client without a database does not set it. |
 | `db.operation.name` | The first word of the SQL, such as `SELECT` or `INSERT`. Or `BEGIN`, `COMMIT`, `ROLLBACK`, `BATCH`. |
 | `db.collection.name` | The table, when the statement names one table only. `insert` always sets it. |
 | `db.query.summary` | The operation and the tables, at most 255 characters. Only when the statement names a table. |

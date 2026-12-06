@@ -288,7 +288,8 @@ function instrumentsFor(otel: OtelApi): Instruments {
 
 /** What an operation reads from the client it runs for. `ClientRuntime` has this shape. */
 export interface TelemetryScope {
-  readonly database: string;
+  /** The database, or an empty string for a client without one. See `ClientRuntime.statementDatabase`. */
+  readonly statementDatabase: string;
   readonly config: { readonly protocol: string; readonly traceQueryText: CamusQueryTextMode };
 }
 
@@ -330,7 +331,7 @@ export class CamusOperation {
     private readonly otel: OtelApi,
     private readonly span: OtelSpan,
     private readonly startedAt: number,
-    private readonly database: string,
+    private readonly database: string | undefined,
     private readonly operationName: string | undefined,
   ) {}
 
@@ -418,15 +419,21 @@ export class CamusOperation {
  *
  * The span is a child of the active span. Its name is `{operation} {target}`, where the target is
  * the table when it is known, and the database if not. For a sampled span, `setTarget` replaces the
- * name with the `db.query.summary` when the SQL text names a table.
+ * name with the `db.query.summary` when the SQL text names a table. A client without a database
+ * has no `db.namespace`, and the name of its span is the operation alone when there is no table.
  */
 export function startOperation(scope: TelemetryScope, init: OperationInit): CamusOperation | undefined {
   const otel = api();
   if (otel === undefined) return undefined;
 
-  const database = scope.database;
+  const database = scope.statementDatabase.length > 0 ? scope.statementDatabase : undefined;
   const target = init.collection ?? database;
-  const name = init.operationName === undefined ? target : `${init.operationName} ${target}`;
+  const name =
+    init.operationName === undefined
+      ? (target ?? SYSTEM_NAME)
+      : target === undefined
+        ? init.operationName
+        : `${init.operationName} ${target}`;
 
   const span = tracerFor(otel).startSpan(name, { kind: otel.SpanKind.CLIENT }, otel.context.active());
 
@@ -434,7 +441,7 @@ export function startOperation(scope: TelemetryScope, init: OperationInit): Camu
 
   if (span.isRecording()) {
     span.setAttribute('db.system.name', SYSTEM_NAME);
-    span.setAttribute('db.namespace', database);
+    if (database !== undefined) span.setAttribute('db.namespace', database);
     if (init.operationName !== undefined) span.setAttribute('db.operation.name', init.operationName);
     setTarget(span, init);
     if (init.batchSize !== undefined && init.batchSize > 0) {

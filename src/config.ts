@@ -163,9 +163,10 @@ export interface CamusClientOptions {
    * The database name sent with every statement, transaction, and pipeline.
    *
    * It is optional. A client without it can create, branch, drop, and list databases by name, ping,
-   * read node stats, and run backups. A statement, a transaction, and `createDatabase()` or
-   * `dropDatabase()` with no name reject with `Database is required.` on such a client.
-   * `changeDatabase` sets it later.
+   * read node stats, and run backups. A SQL statement on such a client goes with an empty database,
+   * and the server decides: it runs `SHOW DATABASES` or `GRANT`, and it refuses a table read.
+   * `insert`, a transaction, and `createDatabase()` or `dropDatabase()` with no name reject with
+   * `Database is required.` on such a client. `changeDatabase` sets it later.
    */
   readonly database?: string;
 
@@ -367,8 +368,8 @@ export function resolveConnectionString(connectionString: string): ResolvedConfi
     throw new CamusError(CamusErrorCode.Generic, 'Endpoint is required.');
   }
 
-  // Optional: a client that only creates, branches, or drops databases by name needs none. A
-  // statement on such a client rejects with "Database is required." — see `ClientRuntime.database`.
+  // Optional: a client that only creates, branches, or drops databases by name needs none. See
+  // `ClientRuntime.database` and `ClientRuntime.statementDatabase` for the calls that use it.
   const database = settings.get('Database');
 
   if (database !== undefined) ensureValidDatabase(database);

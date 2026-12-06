@@ -34,15 +34,23 @@ await admin.createBranchDatabase('questline-pr-12', 'questline');
 await admin.dropDatabase('questline-pr-12');
 ```
 
-On such a client, `ping`, `nodeStats` and `backups` also work. `client.database` is an empty string. These calls reject with `CADB0000` `Database is required.` before the driver sends anything:
+On such a client, `ping`, `nodeStats` and `backups` also work. `client.database` is an empty string.
 
-- a statement (`query`, `queryStream`, `scalar`, `execute`, `executeDdl`, `insert`, `prepare`),
-- `beginTransaction` and `transaction`, also with `deferBegin`,
+A SQL statement goes with an empty database (`query`, `queryStream`, `scalar`, `execute`, `executeDdl`, `call`, `prepare`). The server decides. It runs a statement that needs no database, such as `SHOW DATABASES`, `CREATE DATABASE`, `SHOW USERS`, `GRANT` or `SET CLUSTER SETTING`. It refuses a statement that reads a table with `CADB0400` "DatabaseName is required".
+
+```ts
+const databases = await admin.query('SHOW DATABASES');
+```
+
+These calls always need a database. They reject with `CADB0000` `Database is required.` before the driver sends anything:
+
+- `insert`,
+- `beginTransaction` and `transaction`, also with `deferBegin`, and so a pipeline,
 - `createDatabase()`, `dropDatabase()`, `showBranches()` and `showAncestors()` with no name.
 
-`changeDatabase('name')` sets the database. After that, the statements work.
+`changeDatabase('name')` sets the database. After that, the statements of that database work.
 
-Up to 0.16.0, the constructor threw `Database is required.` without `database`. Admin code had to name some database, which the admin calls did not use.
+Version 0.16.1 also refused each SQL statement on such a client. From 0.16.4, the driver sends it. Up to 0.16.0, the constructor threw `Database is required.` without `database`. Admin code had to name some database, which the admin calls did not use.
 
 ## Schema statements (DDL)
 

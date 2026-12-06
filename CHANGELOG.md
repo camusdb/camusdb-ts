@@ -5,6 +5,24 @@ Every notable change to this package is written here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the version
 numbers follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.16.4] — 2026-12-05
+
+### Fixed
+
+- On a client without a database, a SQL statement goes with an empty database: `query`, `queryOne`,
+  `scalar`, `queryStream`, `execute`, `executeDdl`, `call` and `prepare`. The server decides. It runs a
+  statement that needs no database, such as `SHOW DATABASES`, `CREATE DATABASE`, `SHOW USERS`, `GRANT`
+  or `SET CLUSTER SETTING`. It refuses a statement that reads a table with `CADB0400` "DatabaseName is
+  required". 0.16.1 refused each of these statements with `CADB0000` `Database is required.` before it
+  sent them, so a SQL shell on such a client could run none of them. The .NET driver has the same fix
+  in 0.19.7 (47b4834).
+- `insert`, `beginTransaction`, `transaction`, a pipeline, and `createDatabase()`, `dropDatabase()`,
+  `showBranches()` and `showAncestors()` with no name still reject with `CADB0000` before anything is
+  sent.
+- The span of a statement on a client without a database has no `db.namespace`, and its name is the
+  operation alone when the statement names no table. Before, the span start threw the
+  `Database is required.` error.
+
 ## [0.16.3] — 2026-12-01
 
 ### Fixed

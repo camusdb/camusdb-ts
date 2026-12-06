@@ -92,8 +92,9 @@ export class ClientRuntime {
   }
 
   /**
-   * The database for a call that runs against one: a statement, a transaction, a pipeline, or
-   * `createDatabase()` and `dropDatabase()` with no name.
+   * The database for a call that always runs against one: `insert`, a transaction and so a
+   * pipeline, and `createDatabase()`, `dropDatabase()`, `showBranches()` and `showAncestors()` with
+   * no name. A SQL statement uses `statementDatabase`.
    *
    * A client does not need a database to be built, so a client that only creates, branches, or
    * drops databases by name leaves it out. Such a client used to be refused at construction, and
@@ -107,6 +108,20 @@ export class ClientRuntime {
     }
 
     return this.databaseName;
+  }
+
+  /**
+   * The database of a SQL statement: the configured database, or an empty string when the
+   * configuration names none.
+   *
+   * A SQL statement can need no database: `SHOW DATABASES`, `CREATE DATABASE`, `SHOW USERS`,
+   * `GRANT`, `SET CLUSTER SETTING`. Only the server knows which statements need one, so a statement
+   * goes with an empty database, and the server refuses a statement that reads a table with
+   * `CADB0400` "DatabaseName is required". Version 0.16.1 used `database` here, and refused each of
+   * these statements before it sent them. The .NET driver has the same rule from 0.19.7.
+   */
+  get statementDatabase(): string {
+    return this.databaseName ?? '';
   }
 
   /** The request timeout in seconds. */

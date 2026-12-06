@@ -556,7 +556,7 @@ export class CamusClient implements AsyncDisposable {
 
     return this.runtime.transport.executeDdl({
       endpoint,
-      database: this.runtime.database,
+      database: this.runtime.statementDatabase,
       sql,
       timeoutSeconds: options.timeoutSeconds ?? this.runtime.timeoutSeconds,
       prepared: false,
@@ -814,7 +814,7 @@ export class CamusClient implements AsyncDisposable {
     if (!isPreparableStatement(sql)) return;
 
     const policy = this.runtime.preparedStatements;
-    const database = this.runtime.database;
+    const database = this.runtime.statementDatabase;
 
     const endpoint =
       options.transaction !== undefined
@@ -1189,7 +1189,7 @@ export class CamusClient implements AsyncDisposable {
 
       // Consulted even when the pin is already set: the observed revision is what lets the reply's
       // advice refresh the route conditionally, instead of losing to the entry it would refresh.
-      const learned = router.selectEndpoint(this.runtime.database, sql, kind);
+      const learned = router.selectEndpoint(this.runtime.statementDatabase, sql, kind);
       const pinned = await transaction.ensureStarted(learned.endpoint, signal);
 
       return { endpoint: pinned, router, revision: learned.revision };
@@ -1199,7 +1199,7 @@ export class CamusClient implements AsyncDisposable {
       return { endpoint: this.runtime.nextEndpoint(), router: undefined, revision: 0 };
     }
 
-    const learned = router.selectEndpoint(this.runtime.database, sql, kind);
+    const learned = router.selectEndpoint(this.runtime.statementDatabase, sql, kind);
 
     return {
       endpoint: learned.endpoint ?? this.runtime.nextEndpoint(),
@@ -1222,7 +1222,7 @@ export class CamusClient implements AsyncDisposable {
   ): Promise<TransportSqlRequest> {
     return {
       endpoint: route.endpoint,
-      database: this.runtime.database,
+      database: this.runtime.statementDatabase,
       sql,
       parameters,
       timeoutSeconds: options.timeoutSeconds ?? this.runtime.timeoutSeconds,

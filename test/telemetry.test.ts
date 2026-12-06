@@ -323,6 +323,24 @@ describe('spans', () => {
     });
   });
 
+  it('records no db.namespace for a client without a database', async () => {
+    routes();
+
+    const admin = client({ database: undefined });
+
+    await admin.query('SHOW DATABASES');
+    await admin.execute('UPDATE t SET n = 1');
+
+    expect(spans.map((span) => span.name)).toEqual(['SHOW', 'UPDATE t']);
+
+    for (const span of spans) expect(span.attributes).not.toHaveProperty('db.namespace');
+
+    const durations = measured('db.client.operation.duration');
+
+    expect(durations).toHaveLength(2);
+    for (const duration of durations) expect(duration.attributes).not.toHaveProperty('db.namespace');
+  });
+
   it('records the SQL text only when traceQueryText is on', async () => {
     routes();
 

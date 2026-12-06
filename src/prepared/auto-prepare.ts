@@ -49,24 +49,27 @@ export async function shouldPrepare(
 
   if (policy.isDisabled || !isPreparableStatement(sql)) return false;
 
-  const { decision, evicted } = policy.decide(runtime.database, sql);
+  const { decision, evicted } = policy.decide(runtime.statementDatabase, sql);
 
   releaseEvicted(runtime, endpoint, evicted);
 
   switch (decision) {
     case PrepareDecision.Yes:
-      recordPreparedLookup(runtime.database, PreparedResult.Hit);
+      recordPreparedLookup(runtime.statementDatabase, PreparedResult.Hit);
       return true;
 
     case PrepareDecision.Register: {
-      const registered = await registerStatement(runtime, endpoint, runtime.database, sql, options);
+      const registered = await registerStatement(runtime, endpoint, runtime.statementDatabase, sql, options);
 
-      recordPreparedLookup(runtime.database, registered ? PreparedResult.Registered : PreparedResult.Miss);
+      recordPreparedLookup(
+        runtime.statementDatabase,
+        registered ? PreparedResult.Registered : PreparedResult.Miss,
+      );
       return registered;
     }
 
     default:
-      recordPreparedLookup(runtime.database, PreparedResult.Miss);
+      recordPreparedLookup(runtime.statementDatabase, PreparedResult.Miss);
       return false;
   }
 }

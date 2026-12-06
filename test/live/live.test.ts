@@ -783,7 +783,8 @@ describe('database branching', () => {
     await client.dropDatabase(name);
   });
 
-  // The admin client names no database: it is built from an endpoint alone.
+  // The admin client names no database: it is built from an endpoint alone. From 0.16.4 a SQL
+  // statement goes with an empty database, and the server decides whether it needs one.
   it('branches, creates, and drops with a client that names no database', async () => {
     await using admin = new CamusClient({ endpoint: REST_ENDPOINT, timeoutSeconds: 30, ...CREDENTIALS });
 
@@ -795,7 +796,14 @@ describe('database branching', () => {
     await admin.createDatabase(name);
 
     expect((await admin.showBranches(DATABASE)).map((row) => row.database)).toContain(branch);
-    await expect(admin.query('SELECT 1')).rejects.toMatchObject({ message: 'Database is required.' });
+
+    // A statement that needs no database runs.
+    const databases = await admin.query('SHOW DATABASES');
+
+    expect(databases.rows.flatMap((row) => Object.values(row))).toContain(name);
+
+    // The server refuses a statement that needs a database.
+    await expect(admin.query('SELECT 1')).rejects.toMatchObject({ code: 'CADB0400' });
 
     await admin.dropDatabase(name);
   });

@@ -5,6 +5,17 @@ Every notable change to this package is written here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the version
 numbers follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.18.1] — 2026-12-17
+
+### Fixed
+
+- The REST transport gives `CADB0001` (`CamusErrorCode.EndpointUnreachable`) when it cannot connect
+  to a node: the connection was refused, the host or the network could not be reached, the name did
+  not resolve, or the connect timed out. Before, it gave `CADB0000`, so an application could not see
+  that the request was not sent. The gRPC transport already used `CADB0001`. A connection that failed
+  after the request was sent still gives `CADB0000`, and so does the deadline of the request,
+  because the server can already have run it.
+
 ## [0.18.0] — 2026-12-17
 
 ### Added

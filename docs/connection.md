@@ -87,6 +87,7 @@ const client = new CamusClient({
 - The error code tells you if the request left the client:
   - `CADB0001`: the driver did not send the request. You can send it again to another endpoint.
   - `CADB0000`: the connection failed after the driver sent the request. The result is not known. Do not run a commit again from `BEGIN`.
+- REST and gRPC use the same codes. Up to 0.18.0, REST gave `CADB0000` for a refused connection too.
 
 ## What a client shares
 

@@ -100,6 +100,10 @@ export interface HttpTextResponse {
  * into a `CamusError` here, and the endpoint is set aside in the pool. A non-2xx status is left to
  * the caller, because only the caller knows whether the route treats one as an error.
  *
+ * A failure before the request went out gives `CADB0001`, as the gRPC transport does, so the
+ * caller can send the request again. See `failedBeforeSend`. Every other failure gives `CADB0000`,
+ * because the server can already have run the request.
+ *
  * A cancellation the caller asked for is re-thrown as it is. It is not a database failure, the
  * node is not unreachable, and turning it into a `CamusError` would hide the caller's own intent.
  */
@@ -143,7 +147,9 @@ export async function openHttp(
 
     pool?.markUnreachable(init.endpoint);
 
-    throw new CamusError(CamusErrorCode.Generic, describeTransportFailure(url, error), { cause: error });
+    const code = failedBeforeSend(error) ? CamusErrorCode.EndpointUnreachable : CamusErrorCode.Generic;
+
+    throw new CamusError(code, describeTransportFailure(url, error), { cause: error });
   }
 }
 
@@ -393,6 +399,61 @@ function combineSignals(
       callerSignal.removeEventListener('abort', onAbort);
     },
   };
+}
+
+/** Socket errors of a `connect` call: the connection never opened. */
+const CONNECT_ERROR_CODES = new Set([
+  'ECONNREFUSED',
+  'EHOSTUNREACH',
+  'ENETUNREACH',
+  'EADDRNOTAVAIL',
+  'ETIMEDOUT',
+]);
+
+/** Name lookup errors: the driver never had an address to connect to. */
+const RESOLVE_ERROR_CODES = new Set(['ENOTFOUND', 'EAI_AGAIN']);
+
+/** The error undici gives when its own connect timeout passes, before the request goes out. */
+const UNDICI_CONNECT_TIMEOUT = 'UND_ERR_CONNECT_TIMEOUT';
+
+/**
+ * True when `fetch` failed before any byte of the request went out: the connection was refused,
+ * the host could not be reached, the name did not resolve, or the connect timed out.
+ *
+ * `fetch` rejects with a `TypeError` whose `cause` is the error of the socket. This function reads
+ * its `code` together with its `syscall`, because the same code can come from a socket that was
+ * already open. An `EHOSTUNREACH` or an `ETIMEDOUT` from a `read` or a `write` is a request that
+ * was sent and then lost, and a caller told "never sent" can run a commit two times. A connect to
+ * a name with several addresses fails with an `AggregateError`, which counts only when each of
+ * its errors does.
+ *
+ * The request's own deadline gives false. Its error does not tell if the connection opened before
+ * the deadline passed.
+ *
+ * @internal
+ */
+export function failedBeforeSend(error: unknown): boolean {
+  return isConnectError((error as { cause?: unknown } | undefined)?.cause, 0);
+}
+
+function isConnectError(error: unknown, depth: number): boolean {
+  // An AggregateError holds the errors of single connects, one level deep. The bound stops an
+  // error list that holds itself.
+  if (typeof error !== 'object' || error === null || depth > 1) return false;
+
+  const { code, syscall, errors } = error as { code?: unknown; syscall?: unknown; errors?: unknown };
+
+  if (Array.isArray(errors)) {
+    return errors.length > 0 && errors.every((inner) => isConnectError(inner, depth + 1));
+  }
+
+  if (code === UNDICI_CONNECT_TIMEOUT) return true;
+  if (typeof code !== 'string') return false;
+
+  if (syscall === 'connect') return CONNECT_ERROR_CODES.has(code);
+  if (syscall === 'getaddrinfo') return RESOLVE_ERROR_CODES.has(code);
+
+  return false;
 }
 
 function describeTransportFailure(url: string, error: unknown): string {

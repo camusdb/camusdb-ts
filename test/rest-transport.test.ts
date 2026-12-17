@@ -1,3 +1,5 @@
+import net from 'node:net';
+
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 
 import { NO_CREDENTIALS, credentialsFromPassword } from '../src/auth/credentials.js';
@@ -5,8 +7,14 @@ import { CamusTokenProvider } from '../src/auth/token-provider.js';
 import { ColumnType } from '../src/column-type.js';
 import { CamusEndpointPool } from '../src/endpoint-pool.js';
 import { CamusError } from '../src/errors.js';
+import { CamusErrorCode } from '../src/error-codes.js';
 import { CamusIsolationLevel, CamusLocking, CamusTransactionMode } from '../src/options.js';
-import { MAX_RESPONSE_BODY_BYTES, readBody } from '../src/transport/http.js';
+import {
+  MAX_RESPONSE_BODY_BYTES,
+  RequestDeadlineError,
+  failedBeforeSend,
+  readBody,
+} from '../src/transport/http.js';
 import { RestLoginClient } from '../src/auth/rest-login-client.js';
 import { NdjsonRowSource } from '../src/transport/ndjson-row-source.js';
 import { RestTransport } from '../src/transport/rest-transport.js';
@@ -1058,5 +1066,168 @@ describe('the deadline on a response body', () => {
     expect(await source.next()).toBeUndefined();
 
     await source.close();
+  });
+});
+
+/**
+ * The REST transport tells a request that it did not send from a request that it sent and then
+ * lost. A refused connection gives `CADB0001`, so the caller can send the request again. A
+ * connection that the server reset or closed after it read the request gives `CADB0000`, because
+ * the server can already have run it. The gRPC transport uses the same rule.
+ *
+ * The cases with a server use real sockets on the loopback address, so the errors are the ones
+ * `fetch` gives.
+ */
+describe('a transport failure', () => {
+  /** A port on the loopback address on which no process listens. */
+  async function freePort(): Promise<number> {
+    const probe = net.createServer();
+    await new Promise<void>((resolve) => probe.listen(0, '127.0.0.1', resolve));
+    const { port } = probe.address() as net.AddressInfo;
+    await new Promise<void>((resolve) => probe.close(() => resolve()));
+    return port;
+  }
+
+  /**
+   * A server that reads each whole request and then ends the connection with no response: with a
+   * reset (RST) or with a normal close (FIN).
+   */
+  async function losingServer(
+    reset: boolean,
+  ): Promise<{ endpoint: string; requestLines: string[]; stop: () => Promise<void> }> {
+    const requestLines: string[] = [];
+
+    const listener = net.createServer((socket) => {
+      let received = Buffer.alloc(0);
+
+      socket.on('data', (chunk: Buffer) => {
+        received = Buffer.concat([received, chunk]);
+
+        const text = received.toString('latin1');
+        const headerEnd = text.indexOf('\r\n\r\n');
+        if (headerEnd < 0) return;
+
+        const length = /^content-length:\s*(\d+)/im.exec(text.slice(0, headerEnd));
+        if (received.length < headerEnd + 4 + Number(length?.[1] ?? 0)) return;
+
+        requestLines.push(text.slice(0, text.indexOf('\r\n')));
+
+        if (reset) socket.resetAndDestroy();
+        else socket.end();
+      });
+
+      socket.on('error', () => undefined);
+    });
+
+    await new Promise<void>((resolve) => listener.listen(0, '127.0.0.1', resolve));
+    const { port } = listener.address() as net.AddressInfo;
+
+    return {
+      endpoint: `http://127.0.0.1:${String(port)}`,
+      requestLines,
+      stop: () => new Promise<void>((resolve) => listener.close(() => resolve())),
+    };
+  }
+
+  function transportFor(endpoint: string): { transport: RestTransport; pool: CamusEndpointPool } {
+    const pool = new CamusEndpointPool(endpoint);
+    pool.clock = () => 0;
+
+    const auth = new CamusTokenProvider({
+      credentials: NO_CREDENTIALS,
+      resolveLoginClient: () => {
+        throw new Error('no login expected');
+      },
+      resolveEndpoint: () => endpoint,
+      resolveTimeoutSeconds: () => 5,
+    });
+
+    return { transport: new RestTransport(pool, auth), pool };
+  }
+
+  it('gives CADB0001 for a refused connection', async () => {
+    const endpoint = `http://127.0.0.1:${String(await freePort())}`;
+    const { transport, pool } = transportFor(endpoint);
+
+    const error = await transport.executeQuery(sqlRequest({ endpoint })).then(
+      () => undefined,
+      (reason: unknown) => reason,
+    );
+
+    expect(error).toBeInstanceOf(CamusError);
+    expect((error as CamusError).code).toBe(CamusErrorCode.EndpointUnreachable);
+    expect((error as CamusError).message).toContain(endpoint);
+    expect(pool.isQuarantined(endpoint)).toBe(true);
+  });
+
+  it.each([
+    ['reset', true],
+    ['closed', false],
+  ])('gives CADB0000 for a connection that the server %s after it read the request', async (_, reset) => {
+    const server = await losingServer(reset);
+
+    try {
+      const { transport, pool } = transportFor(server.endpoint);
+
+      const error = await transport.executeQuery(sqlRequest({ endpoint: server.endpoint })).then(
+        () => undefined,
+        (reason: unknown) => reason,
+      );
+
+      expect(error).toBeInstanceOf(CamusError);
+      expect((error as CamusError).code).toBe(CamusErrorCode.Generic);
+      expect(server.requestLines.some((line) => line.includes('/execute-sql-query'))).toBe(true);
+      // The node stopped answering, so the endpoint is set aside all the same.
+      expect(pool.isQuarantined(server.endpoint)).toBe(true);
+    } finally {
+      await server.stop();
+    }
+  });
+
+  /** The rejection of `fetch`: a `TypeError` whose cause is the error of the socket. */
+  function fetchFailed(cause: unknown): TypeError {
+    return new TypeError('fetch failed', { cause });
+  }
+
+  function socketError(code: string, syscall?: string): Error {
+    return Object.assign(new Error(`${syscall ?? ''} ${code}`), { code, syscall });
+  }
+
+  it.each([
+    ['a refused connect', socketError('ECONNREFUSED', 'connect')],
+    ['a host that cannot be reached', socketError('EHOSTUNREACH', 'connect')],
+    ['a network that cannot be reached', socketError('ENETUNREACH', 'connect')],
+    ['a connect that the system timed out', socketError('ETIMEDOUT', 'connect')],
+    ['a name that does not resolve', socketError('ENOTFOUND', 'getaddrinfo')],
+    ['a name lookup to try again', socketError('EAI_AGAIN', 'getaddrinfo')],
+    ['the connect timeout of undici', socketError('UND_ERR_CONNECT_TIMEOUT')],
+    [
+      'a refused connect to each address of a name',
+      new AggregateError([socketError('ECONNREFUSED', 'connect'), socketError('ECONNREFUSED', 'connect')]),
+    ],
+  ])('reads %s as a request that was not sent', (_, cause) => {
+    expect(failedBeforeSend(fetchFailed(cause))).toBe(true);
+  });
+
+  it.each([
+    ['a reset after the request was sent', socketError('ECONNRESET', 'read')],
+    ['a host that went away under an open connection', socketError('EHOSTUNREACH', 'read')],
+    ['a timeout of an open connection', socketError('ETIMEDOUT', 'read')],
+    ['a write that failed', socketError('EPIPE', 'write')],
+    ['a connection that the server closed', socketError('UND_ERR_SOCKET')],
+    ['a refused code with no syscall', socketError('ECONNREFUSED')],
+    ['a port that fetch refuses to use', new Error('bad port')],
+    [
+      'an AggregateError with one error after the send',
+      new AggregateError([socketError('ECONNREFUSED', 'connect'), socketError('ECONNRESET', 'read')]),
+    ],
+    ['an empty AggregateError', new AggregateError([])],
+  ])('reads %s as a request that can have reached the server', (_, cause) => {
+    expect(failedBeforeSend(fetchFailed(cause))).toBe(false);
+  });
+
+  it('reads the request deadline as a request that can have reached the server', () => {
+    expect(failedBeforeSend(new RequestDeadlineError(5))).toBe(false);
+    expect(failedBeforeSend(undefined)).toBe(false);
   });
 });

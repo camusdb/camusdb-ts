@@ -841,13 +841,14 @@ describe('CamusPipeline over REST', () => {
     ]);
   });
 
-  it('refuses trigger DDL at queue time', async () => {
+  it('refuses trigger and procedure DDL at queue time', async () => {
     restRoutes();
 
     const client = restClient();
     const txn = await client.beginTransaction({ deferBegin: true });
 
     expect(() => txn.pipeline().execute('DROP TRIGGER audit ON robots')).toThrow(CamusError);
+    expect(() => txn.pipeline().execute('DROP PROCEDURE log_it')).toThrow(CamusError);
 
     await txn.rollback();
   });

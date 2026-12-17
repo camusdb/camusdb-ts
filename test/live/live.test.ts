@@ -43,6 +43,11 @@
  *                             loads the server repository's test fixture
  *                             CamusDB.Tests.Extensions/Fixture.Good (extension_assemblies), and a
  *                             superuser for CALL
+ *   CAMUS_LIVE_INLINE_PROCEDURES
+ *                             set to true to run the inline procedure cases, which need a server from
+ *                             0.20.1 with inline_procedures_enabled
+ *   CAMUS_LIVE_EDITIONS       set to true to run the schema edition and database alias cases, which need
+ *                             a server built from 2026-12-14
  *
  * Every case creates its own table and drops it afterwards, so the suite leaves nothing behind and
  * two runs never collide.
@@ -85,6 +90,8 @@ const ARRAY_ELEMENT_TYPES = process.env.CAMUS_LIVE_ARRAY_ELEMENT_TYPES?.toLowerC
 const PIPELINE = process.env.CAMUS_LIVE_PIPELINE?.toLowerCase() === 'true';
 const NODE_STATS = process.env.CAMUS_LIVE_NODE_STATS?.toLowerCase() === 'true';
 const EXTENSIONS = process.env.CAMUS_LIVE_EXTENSIONS?.toLowerCase() === 'true';
+const INLINE_PROCEDURES = process.env.CAMUS_LIVE_INLINE_PROCEDURES?.toLowerCase() === 'true';
+const EDITIONS = process.env.CAMUS_LIVE_EDITIONS?.toLowerCase() === 'true';
 
 const CREDENTIALS =
   process.env.CAMUS_LIVE_USER === undefined
@@ -597,6 +604,36 @@ function suite(name: string, options: Partial<CamusClientOptions>): void {
 
       expect(row?.year).toBe(2002);
     });
+
+    // Over REST the request is never sent, because `fetch` refuses a signal that is already aborted.
+    it.runIf(options.protocol === 'grpc')(
+      'releases the locks of a transaction whose rollback got an aborted signal',
+      async () => {
+        const table = await createRobotsTable();
+        const id = await insertRobot(table, { name: 'locked', year: 2000 });
+        const write = `UPDATE ${table} SET year = @year WHERE id = @id`;
+
+        const abandoned = await client.beginTransaction({ locking: 'Pessimistic' });
+        await client.execute(write, { id: camus.id(id), year: 2001 }, { transaction: abandoned });
+
+        await expect(
+          abandoned.rollback(AbortSignal.abort(new Error('the request deadline passed'))),
+        ).rejects.toThrow('the request deadline passed');
+
+        // The server still got the rollback, so its locks do not block the next writer.
+        const next = await client.beginTransaction({ locking: 'Pessimistic' });
+        await client.execute(
+          write,
+          { id: camus.id(id), year: 2002 },
+          { transaction: next, timeoutSeconds: 5 },
+        );
+        await next.commit();
+
+        expect(await client.scalar(`SELECT year FROM ${table} WHERE id = @id`, { id: camus.id(id) })).toBe(
+          2002,
+        );
+      },
+    );
 
     it('reads its own writes inside a transaction', async () => {
       const table = await createRobotsTable();
@@ -2126,6 +2163,149 @@ describe.runIf(EXTENSIONS)('C# extensions', () => {
         );
 
         expect(result.rows).toEqual([{ tag: '[Hello World]' }]);
+      });
+    });
+  }
+});
+
+describe.runIf(INLINE_PROCEDURES)('inline procedures', () => {
+  for (const [name, options] of [
+    ['REST transport', { protocol: 'rest', endpoint: REST_ENDPOINT }],
+    ['gRPC transport', { protocol: 'grpc', endpoint: GRPC_ENDPOINT }],
+  ] as const) {
+    it(`creates, calls, replaces, and drops a procedure whose name is a keyword over the ${name}`, async () => {
+      const database = uniqueName('proc');
+
+      await using client = new CamusClient({ database, timeoutSeconds: 30, ...CREDENTIALS, ...options });
+
+      await client.createDatabase();
+
+      try {
+        const body = (note: string): string =>
+          'PROCEDURE `order`(i INT64) LANGUAGE csharp AS $$\n' +
+          `    await Sql.Set("i", i).ExecuteAsync("INSERT INTO notes (id, note) VALUES (@i, '${note}')");\n` +
+          '$$';
+
+        await client.execute('CREATE TABLE notes (id INT64 PRIMARY KEY NOT NULL, note STRING)');
+        await client.execute(`CREATE ${body('first')}`);
+
+        expect(await client.call('`order`', { i: 1 })).toMatchObject({ affectedRows: 1 });
+
+        await client.execute(`CREATE OR REPLACE ${body('second')}`);
+        await client.transaction(async (transaction) => {
+          await client.call('`order`', { i: 2 }, { transaction });
+        });
+
+        expect((await client.query('SELECT id, note FROM notes ORDER BY id')).rows).toEqual([
+          { id: 1, note: 'first' },
+          { id: 2, note: 'second' },
+        ]);
+        // The server can also list the replaced version for a moment, with the state `unloading`.
+        expect((await client.query<{ name: string }>('SHOW PROCEDURES')).rows).toContainEqual(
+          expect.objectContaining({ name: 'order', state: 'compiled' }),
+        );
+
+        await client.execute('DROP PROCEDURE `order`');
+
+        await expect(client.call('`order`', { i: 3 })).rejects.toBeInstanceOf(CamusError);
+      } finally {
+        await client.dropDatabase();
+      }
+    });
+  }
+});
+
+describe.runIf(EDITIONS)('schema editions and database aliases', () => {
+  for (const [name, options] of [
+    ['REST transport', { protocol: 'rest', endpoint: REST_ENDPOINT }],
+    ['gRPC transport', { protocol: 'grpc', endpoint: GRPC_ENDPOINT }],
+  ] as const) {
+    describe(name, () => {
+      const open = (database?: string): CamusClient =>
+        new CamusClient({
+          ...(database === undefined ? {} : { database }),
+          timeoutSeconds: 30,
+          ...CREDENTIALS,
+          ...options,
+        });
+
+      it('serves the old and the new schema, and rolls the new one back with a warning', async () => {
+        const database = uniqueName('shop');
+
+        await using old = open(database);
+        await using next = open(`${database}@v2`);
+
+        await old.createDatabase();
+
+        try {
+          await old.execute('CREATE TABLE orders (id INT64 PRIMARY KEY NOT NULL, note STRING)');
+          await old.execute("INSERT INTO orders (id, note) VALUES (1, 'a')");
+
+          const block = await old.beginTransaction();
+
+          for (const sql of [
+            "BEGIN EDITION 'v2' WITH (DEADLINE = '2 days')",
+            "ALTER TABLE orders ADD COLUMN region STRING NOT NULL USING ('unknown')",
+            'ALTER TABLE orders RENAME TO customer_orders',
+          ]) {
+            await old.executeDdl(sql, { transaction: block });
+          }
+
+          await block.commit();
+
+          await next.execute("INSERT INTO customer_orders (id, note, region) VALUES (2, 'b', 'PH')");
+          await old.execute("INSERT INTO orders (id, note) VALUES (3, 'c')");
+
+          expect((await next.query('SELECT id, region FROM customer_orders ORDER BY id')).rows).toEqual([
+            { id: 1, region: 'unknown' },
+            { id: 2, region: 'PH' },
+            { id: 3, region: 'unknown' },
+          ]);
+          expect((await old.query('SELECT id, note FROM orders ORDER BY id')).rows).toEqual([
+            { id: 1, note: 'a' },
+            { id: 2, note: 'b' },
+            { id: 3, note: 'c' },
+          ]);
+
+          // The name selects an edition, so the driver refuses it here, and the database stays.
+          await expect(next.dropDatabase()).rejects.toMatchObject({ code: 'CADB0400' });
+
+          const rolledBack = await old.execute(`ALTER DATABASE ${database} ROLLBACK EDITION 'v2'`);
+
+          expect(rolledBack.warning).toContain('region');
+          await expect(next.query('SELECT id FROM customer_orders')).rejects.toMatchObject({
+            code: 'CADB0853',
+          });
+        } finally {
+          await old.dropDatabase();
+        }
+      });
+
+      it('reaches a renamed database through its alias', async () => {
+        const before = uniqueName('before');
+        const after = uniqueName('after');
+
+        await using admin = open();
+        await using client = open(before);
+
+        await client.createDatabase();
+        await client.execute('CREATE TABLE t (id INT64 PRIMARY KEY NOT NULL)');
+        await admin.executeDdl(`RENAME DATABASE ${before} TO ${after} WITH (ALIAS = true)`);
+
+        try {
+          await client.execute('INSERT INTO t (id) VALUES (1)');
+          expect(await client.scalar('SELECT count(*) FROM t')).toBe(1);
+
+          // A drop and a creation do not take the alias for the database.
+          await expect(client.dropDatabase()).rejects.toMatchObject({ code: 'CADB0400' });
+          await expect(client.createDatabase()).rejects.toMatchObject({ code: 'CADB0012' });
+          await client.createDatabase(undefined, { ifNotExists: true });
+
+          await admin.executeDdl(`ALTER DATABASE ${after} DROP ALIAS ${before}`);
+          await expect(client.query('SELECT id FROM t')).rejects.toMatchObject({ code: 'CADB0010' });
+        } finally {
+          await admin.dropDatabase(after);
+        }
       });
     });
   }

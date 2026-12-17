@@ -673,6 +673,29 @@ describe('gRPC endpoint health', () => {
     expect(pool.isQuarantined('http://a:9005')).toBe(false);
   });
 
+  it('reads the retry time of a refused login from its trailer', () => {
+    const refused = (retryAfter: string | undefined): GrpcStatusError =>
+      Object.assign(status(8, 'Too many authentication attempts'), {
+        metadata: fakeMetadata({
+          'camus-error-code': 'CADB0518',
+          'camus-error-message': 'Too many authentication attempts',
+          ...(retryAfter === undefined ? {} : { 'camus-retry-after-ms': retryAfter }),
+        }),
+      });
+
+    const error = translateGrpcFailure(undefined, 'http://a:9005', refused('1500'));
+
+    expect(error).toMatchObject({ code: 'CADB0518', retryAfterMs: 1500 });
+
+    // A value that is not a positive whole number is ignored.
+    for (const malformed of [undefined, '', '0', '-5', '1.5', 'soon', '9'.repeat(30)]) {
+      const ignored = translateGrpcFailure(undefined, 'http://a:9005', refused(malformed));
+
+      expect(ignored.code).toBe('CADB0518');
+      expect('retryAfterMs' in ignored).toBe(false);
+    }
+  });
+
   /**
    * The shape a `BatchExecute` stream ends with when the token it opened with expires. The stream
    * is long-lived and carries the bearer it was built with, so the server refuses the next
@@ -965,6 +988,37 @@ describe('the batch stream frames', () => {
     await subject.dispose();
   });
 
+  it('never writes an operation whose signal is already aborted', async () => {
+    const { subject, streams } = framed(answerAll);
+    const aborted = AbortSignal.abort(new Error('caller stopped'));
+    const handle = { txnIdPt: '7', txnIdCounter: 1, causalTokenN: 0, causalTokenL: '0', causalTokenC: '0' };
+
+    await expect(subject.enqueueQuery({ sql: 'query' }, 0, aborted)).rejects.toThrow('caller stopped');
+    await expect(subject.enqueueNonQuery({ sql: 'write' }, 0, aborted)).rejects.toThrow('caller stopped');
+    await expect(subject.enqueueStart({ database: 'db' }, 0, aborted)).rejects.toThrow('caller stopped');
+    await expect(subject.enqueueCommit({ txnHandle: handle }, 0, aborted)).rejects.toThrow('caller stopped');
+    await expect(subject.ensurePrepared(0, 'db', 'prepare', aborted)).rejects.toThrow('caller stopped');
+
+    await subject.enqueueNonQuery({ sql: 'after' }, 0, undefined);
+
+    expect(streams).toHaveLength(1);
+    expect(streams[0]!.sent.map((request) => request.request?.sql)).toEqual(['after']);
+
+    await subject.dispose();
+  });
+
+  it('still writes a rollback whose signal is already aborted', async () => {
+    const { subject, streams } = framed(answerAll);
+    const aborted = AbortSignal.abort(new Error('caller stopped'));
+
+    await expect(subject.enqueueRollback({ database: 'db' }, 0, aborted)).rejects.toThrow('caller stopped');
+    await Promise.resolve();
+
+    expect(streams[0]!.sent.map((request) => request.kind)).toEqual([GrpcBatchStatementKind.Rollback]);
+
+    await subject.dispose();
+  });
+
   it('writes a rollback the caller no longer waits for', async () => {
     const { subject, streams } = framed(() => {
       // Never answers, so only the cancellation settles the operation.
@@ -1195,6 +1249,26 @@ describe('the batch stream rotation', () => {
     token = 'second';
     await subject.enqueueNonQuery({ sql: 'B' }, undefined, undefined);
 
+    expect(streams[0]!.closed).toBe(true);
+
+    await subject.dispose();
+  });
+
+  it('closes a retired stream at once after a rollback that nobody waited for', async () => {
+    let token: string | undefined = 'first';
+    const { subject, streams } = rotating(() => token);
+    const aborted = AbortSignal.abort(new Error('caller stopped'));
+
+    await expect(subject.enqueueRollback({ database: 'db' }, 0, aborted)).rejects.toThrow('caller stopped');
+    await Promise.resolve();
+
+    expect(streams[0]!.sent.map((request) => request.kind)).toEqual([GrpcBatchStatementKind.Rollback]);
+
+    // The rollback holds nothing on the stream, so the stream does not wait for its drain timeout.
+    token = 'second';
+    await subject.enqueueNonQuery({ sql: 'A' }, undefined, undefined);
+
+    expect(streams).toHaveLength(2);
     expect(streams[0]!.closed).toBe(true);
 
     await subject.dispose();

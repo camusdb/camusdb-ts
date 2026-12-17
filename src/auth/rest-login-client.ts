@@ -43,7 +43,7 @@ export class RestLoginClient implements CamusLoginClient {
       signal,
     });
 
-    if (!response.ok) throw translateErrorBody(response.status, text);
+    if (!response.ok) throw translateErrorBody(response, text);
 
     if (text.length === 0) {
       // A 200 with nothing in it is a broken reply, not a rejected credential. Reporting it as
@@ -85,7 +85,7 @@ export class RestLoginClient implements CamusLoginClient {
       signal,
     });
 
-    if (!response.ok) throw translateErrorBody(response.status, text);
+    if (!response.ok) throw translateErrorBody(response, text);
   }
 }
 

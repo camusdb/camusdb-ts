@@ -69,11 +69,20 @@ const NODE_TIMERS: CamusRenewalTimers = {
  * in use, and a refused login runs no statement, so sending it again is always safe. Only the
  * driver can do that: the login runs inside the statement that needed the token, and that statement
  * can belong to an explicit transaction that cannot be replayed alone. The list is short because
- * the same code also reports the per-account login rate limit, which a few seconds do not clear.
- * Each wait is randomized between half and one and a half times its value, so many clients that
- * the server refused together do not return together.
+ * an older server also reports its login rate limit with the same code and no retry time, and a few
+ * seconds do not clear that limit. A refusal that carries a retry time is the rate limit, and the
+ * provider holds it instead; see `MAX_REFUSAL_HOLD_MS`. Each wait is randomized between half and one
+ * and a half times its value, so many clients that the server refused together do not return
+ * together.
  */
 export const DEFAULT_BUSY_LOGIN_RETRY_DELAYS_MS: readonly number[] = [250, 750, 1500];
+
+/**
+ * The longest time the provider holds a login that the rate limit refused, whatever retry time the
+ * server sends. It bounds the effect of a wrong value. The server's login windows are one minute
+ * long.
+ */
+export const MAX_REFUSAL_HOLD_MS = 120_000;
 
 /**
  * Owns a client's bearer token: mints it from the configured credentials on first use, hands the
@@ -103,6 +112,12 @@ export const DEFAULT_BUSY_LOGIN_RETRY_DELAYS_MS: readonly number[] = [250, 750, 
  * **Busy server.** A login that the server refuses as busy (`CADB0518`) is sent again after a short,
  * randomized wait, a few times, before the refusal reaches the caller. See
  * `DEFAULT_BUSY_LOGIN_RETRY_DELAYS_MS`.
+ *
+ * **Rate limit.** A login that the server's rate limit refused carries the time until the limit starts
+ * a new window (`CamusError.retryAfterMs`). The provider does not send that login again. It holds the
+ * refusal until that time, and a statement that needs a token in that time gets the refusal at once,
+ * with no login of its own. Without the hold, each statement sent its own logins, the server counted
+ * each one, and the refusals continued for as long as statements arrived.
  *
  * A token supplied directly is used as written and never renewed — the driver has no password to
  * mint a replacement with — so a `CADB0516` on that path reaches the caller rather than a retry.
@@ -161,6 +176,9 @@ export class CamusTokenProvider {
 
   /** No background renewal starts before this time, after a failed one. */
   private renewalRetryAfter = 0;
+
+  /** A login that the rate limit refused, held until `until`; see `holdRefusal`. */
+  private heldRefusal: { readonly refusal: CamusError; readonly until: number } | undefined;
 
   /**
    * True when a statement took the token after the last login that published one. The renewal
@@ -252,6 +270,9 @@ export class CamusTokenProvider {
    * and one background login replaces it, so a statement does not wait for a token it does not
    * need yet. The caller waits for a login only when there is no token, or the token expired.
    * Reports `undefined` when no credentials are configured.
+   *
+   * @throws {CamusError} `CADB0518` at once, with no login, while the provider holds a login that the
+   * rate limit refused.
    */
   async getToken(signal?: AbortSignal): Promise<string | undefined> {
     const cached = this.tryGetCached();
@@ -268,7 +289,10 @@ export class CamusTokenProvider {
 
     // A caller that arrives during a login awaits that login rather than issuing its own. That
     // includes a background renewal that is still in flight when the token expires.
-    this.inFlight ??= this.startLogin(CamusLoginMode.Blocking, signal);
+    if (this.inFlight === undefined) {
+      this.throwIfRefusalHeld();
+      this.inFlight = this.startLogin(CamusLoginMode.Blocking, signal);
+    }
 
     const token = await this.inFlight;
 
@@ -309,6 +333,9 @@ export class CamusTokenProvider {
     this.generation++;
     this.inFlight = undefined;
 
+    // An explicit login is the caller's own decision, and it can name other credentials.
+    this.heldRefusal = undefined;
+
     const token = await this.startLogin(CamusLoginMode.Explicit, signal);
 
     this.usedSinceLogin = true;
@@ -344,7 +371,8 @@ export class CamusTokenProvider {
   /**
    * Starts one login in the background to replace the current token, which is past its renewal
    * point but still in use. At most one login is in flight per provider, and after a failed
-   * renewal the next starts only after `BACKGROUND_RENEWAL_RETRY_DELAY_MS`.
+   * renewal the next starts only after `BACKGROUND_RENEWAL_RETRY_DELAY_MS`, or after the retry time
+   * of the rate limit when that is longer.
    */
   private startBackgroundRenewal(): void {
     if (this.inFlight !== undefined) return;
@@ -358,9 +386,12 @@ export class CamusTokenProvider {
     // timer or a later statement tries again after the delay. If the token expires first, the next
     // statement logs in itself and surfaces the error. A statement that joined this flight gets the
     // error.
-    pending.catch(() => {
-      this.renewalRetryAfter = this.clock() + BACKGROUND_RENEWAL_RETRY_DELAY_MS;
-      this.scheduleRenewal(BACKGROUND_RENEWAL_RETRY_DELAY_MS);
+    pending.catch((error: unknown) => {
+      const retryAfterMs = CamusError.is(error) ? (error.retryAfterMs ?? 0) : 0;
+      const wait = Math.max(BACKGROUND_RENEWAL_RETRY_DELAY_MS, Math.min(retryAfterMs, MAX_REFUSAL_HOLD_MS));
+
+      this.renewalRetryAfter = this.clock() + wait;
+      this.scheduleRenewal(wait);
     });
   }
 
@@ -477,13 +508,17 @@ export class CamusTokenProvider {
         );
         break;
       } catch (error) {
-        if (
-          !CamusError.is(error) ||
-          error.code !== CamusErrorCode.TooManyAuthAttempts ||
-          attempt >= retryDelays.length
-        ) {
+        if (!CamusError.is(error) || error.code !== CamusErrorCode.TooManyAuthAttempts) throw error;
+
+        // The rate limit: a login sent before the retry time is refused again. A `login()` call
+        // during the round trip replaced the credentials, and the refusal says nothing about the
+        // new ones.
+        if (error.retryAfterMs !== undefined) {
+          if (generation === this.generation) this.holdRefusal(error, error.retryAfterMs);
           throw error;
         }
+
+        if (attempt >= retryDelays.length) throw error;
 
         await delay(jitter(retryDelays[attempt]!), signal);
       }
@@ -497,6 +532,7 @@ export class CamusTokenProvider {
       this.token = minted.token;
       this.renewAfter = requestedAt + renewAfterMs;
       this.expiresAt = requestedAt + expiresAfterMs;
+      this.heldRefusal = undefined;
 
       // The new token has served no statement yet. A caller that waited for this login marks it.
       this.usedSinceLogin = false;
@@ -504,6 +540,38 @@ export class CamusTokenProvider {
     }
 
     return minted.token;
+  }
+
+  /**
+   * Holds a refusal by the server's login rate limit until its retry time, or for
+   * `MAX_REFUSAL_HOLD_MS` when that is shorter. Until then, `getToken` throws the refusal to each
+   * statement that needs a token, and sends no login.
+   *
+   * The server counts every login it refuses, so a login sent in this time only extends the refusals.
+   * A held refusal affects only a statement that has no usable token: a token from before the refusal
+   * is still sent until it expires. The hold ends early when a login succeeds, and when the caller
+   * logs in explicitly. Its end is randomized up to a tenth later, so the providers that one window
+   * refused do not all log in at the instant the next window starts.
+   */
+  private holdRefusal(refusal: CamusError, retryAfterMs: number): void {
+    const hold = Math.min(retryAfterMs, MAX_REFUSAL_HOLD_MS) * (1 + 0.1 * Math.random());
+
+    this.heldRefusal = { refusal, until: this.clock() + hold };
+  }
+
+  /**
+   * Throws the held refusal while it is held: a new error with the same code and message, whose
+   * `retryAfterMs` is the time that remains. Each caller gets its own error, with its own stack.
+   */
+  private throwIfRefusalHeld(): void {
+    if (this.heldRefusal === undefined) return;
+
+    const { refusal, until } = this.heldRefusal;
+    const remaining = until - this.clock();
+
+    if (remaining <= 0) return;
+
+    throw new CamusError(refusal.code, refusal.message, { retryAfterMs: Math.ceil(remaining) });
   }
 
   /**

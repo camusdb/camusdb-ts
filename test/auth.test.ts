@@ -7,6 +7,7 @@ import type { CamusRenewalTimers } from '../src/auth/token-provider.js';
 import {
   BACKGROUND_RENEWAL_RETRY_DELAY_MS,
   CamusTokenProvider,
+  MAX_REFUSAL_HOLD_MS,
   MAX_REPORTED_TOKEN_LIFETIME_MS,
 } from '../src/auth/token-provider.js';
 import { CamusError } from '../src/errors.js';
@@ -14,7 +15,7 @@ import { AuthenticatingTransport } from '../src/transport/authenticating-transpo
 import type { CamusTransport, DdlTransportResult, TransportSqlRequest } from '../src/transport/transport.js';
 import { CamusResultSet } from '../src/result-set.js';
 import { CamusProtocol } from '../src/config.js';
-import { FakeCamusServer } from './support/fake-server.js';
+import { FakeCamusServer, respondJson } from './support/fake-server.js';
 
 /** A login client that records what it was asked and answers from a script. */
 class ScriptedLoginClient implements CamusLoginClient {
@@ -732,6 +733,194 @@ describe('the renewal timer', () => {
   });
 });
 
+/** Refuses the next `limited` logins by the rate limit, with a retry time, and then mints tokens. */
+class RateLimitedLoginClient implements CamusLoginClient {
+  logins = 0;
+
+  private minted = 0;
+
+  constructor(
+    public limited: number,
+    public retryAfterMs: number,
+    private readonly expiresInMs?: number,
+  ) {}
+
+  async login(): Promise<CamusLoginResult> {
+    this.logins++;
+
+    await new Promise((resolve) => setTimeout(resolve, 1));
+
+    if (this.limited > 0) {
+      this.limited--;
+      throw new CamusError('CADB0518', 'Too many authentication attempts for this account; retry later', {
+        retryAfterMs: this.retryAfterMs,
+      });
+    }
+
+    return { token: `token-${String(++this.minted)}`, expiresInMs: this.expiresInMs };
+  }
+
+  async logout(): Promise<void> {
+    // These tests never revoke a token.
+  }
+}
+
+describe('a login that the rate limit refused', () => {
+  const WINDOW_LEFT = 30_000;
+
+  // The hold ends at most a tenth after the retry time. One second more is past it for any jitter.
+  const PAST_THE_HOLD = WINDOW_LEFT * 1.1 + 1000;
+
+  function limited(client: CamusLoginClient): { auth: CamusTokenProvider; clock: FakeClock } {
+    const clock = new FakeClock();
+    const auth = clock.attach(provider(client));
+
+    auth.busyLoginRetryDelaysMs = [0, 0, 0];
+
+    return { auth, clock };
+  }
+
+  async function refusalOf(auth: CamusTokenProvider): Promise<CamusError> {
+    return auth.getToken().then(
+      () => {
+        throw new Error('The login was not refused.');
+      },
+      (error: unknown) => error as CamusError,
+    );
+  }
+
+  it('is not sent again until its retry time', async () => {
+    const client = new RateLimitedLoginClient(1, WINDOW_LEFT);
+    const { auth, clock } = limited(client);
+
+    const first = await refusalOf(auth);
+
+    expect(first).toMatchObject({ code: 'CADB0518', retryAfterMs: WINDOW_LEFT });
+    expect(client.logins).toBe(1); // no quick retries: they cannot clear a rate limit
+
+    clock.advance(10_000);
+
+    const held = await refusalOf(auth);
+
+    expect(held).toBeInstanceOf(CamusError);
+    expect(held).not.toBe(first);
+    expect(held.code).toBe('CADB0518');
+    expect(held.message).toBe(first.message);
+    expect(held.retryAfterMs).toBeGreaterThanOrEqual(WINDOW_LEFT - 10_000);
+    expect(held.retryAfterMs).toBeLessThanOrEqual(WINDOW_LEFT * 1.1 - 10_000);
+    expect(client.logins).toBe(1); // the held refusal sent no login
+
+    clock.advance(PAST_THE_HOLD);
+
+    expect(await auth.getToken()).toBe('token-1');
+    expect(client.logins).toBe(2);
+  });
+
+  it('gives the refusal to every concurrent caller, with one login', async () => {
+    const client = new RateLimitedLoginClient(Number.MAX_SAFE_INTEGER, WINDOW_LEFT);
+    const { auth } = limited(client);
+
+    const refusals = await Promise.all(Array.from({ length: 16 }, () => refusalOf(auth)));
+
+    expect(refusals.map((refusal) => refusal.code)).toEqual(Array(16).fill('CADB0518'));
+    expect(client.logins).toBe(1);
+  });
+
+  it('is not held when the refusal carries no retry time, as for a busy server', async () => {
+    let logins = 0;
+
+    const { auth } = limited({
+      async login() {
+        logins++;
+        if (logins <= 4) throw new CamusError('CADB0518', 'Authentication is busy; retry shortly');
+        return { token: 'token-1' };
+      },
+      async logout() {},
+    });
+
+    expect((await refusalOf(auth)).retryAfterMs).toBeUndefined();
+    expect(logins).toBe(4);
+
+    expect(await auth.getToken()).toBe('token-1');
+    expect(logins).toBe(5);
+  });
+
+  it('is held for a bounded time, whatever retry time the server sends', async () => {
+    const client = new RateLimitedLoginClient(1, 24 * 60 * 60 * 1000);
+    const { auth, clock } = limited(client);
+
+    await refusalOf(auth);
+
+    clock.advance(MAX_REFUSAL_HOLD_MS - 1);
+    await refusalOf(auth);
+    expect(client.logins).toBe(1);
+
+    clock.advance(MAX_REFUSAL_HOLD_MS * 0.1 + 1);
+    expect(await auth.getToken()).toBe('token-1');
+    expect(client.logins).toBe(2);
+  });
+
+  it('does not stop an explicit login, whose success ends the hold', async () => {
+    const client = new RateLimitedLoginClient(1, WINDOW_LEFT);
+    const { auth } = limited(client);
+
+    await refusalOf(auth);
+
+    expect(await auth.login('app', 'secret')).toBe('token-1');
+    expect(await auth.getToken()).toBe('token-1');
+    expect(client.logins).toBe(2);
+
+    // A token that the server rejects later is replaced at once: no hold is left.
+    auth.invalidate('token-1');
+    expect(await auth.getToken()).toBe('token-2');
+  });
+
+  it('does not hold the credentials that a login() call installed during the round trip', async () => {
+    const { auth } = limited({
+      async login(_endpoint, user) {
+        await new Promise((resolve) => setTimeout(resolve, user === 'app' ? 10 : 1));
+        if (user === 'app') throw new CamusError('CADB0518', 'limited', { retryAfterMs: WINDOW_LEFT });
+        return { token: `token-for-${user}` };
+      },
+      async logout() {},
+    });
+
+    const superseded = refusalOf(auth);
+
+    expect(await auth.login('other', 'secret')).toBe('token-for-other');
+    expect((await superseded).code).toBe('CADB0518');
+
+    auth.invalidate('token-for-other');
+    expect(await auth.getToken()).toBe('token-for-other');
+  });
+
+  it('makes a background renewal wait for the retry time, while the old token is sent', async () => {
+    const client = new RateLimitedLoginClient(0, WINDOW_LEFT, 15 * 60_000);
+    const { auth, clock } = limited(client);
+
+    expect(await auth.getToken()).toBe('token-1');
+
+    client.limited = 1;
+    clock.advance(12 * 60_000); // 80% of the lifetime: the timer renews
+    await settled(auth);
+
+    expect(client.logins).toBe(2);
+    expect(clock.pendingDelays).toEqual([WINDOW_LEFT]);
+
+    // Inside the retry time, also past the usual retry delay, no renewal starts.
+    clock.advance(BACKGROUND_RENEWAL_RETRY_DELAY_MS + 1);
+    expect(await auth.getToken()).toBe('token-1');
+    expect(auth.loginInFlight).toBe(false);
+    expect(client.logins).toBe(2);
+
+    clock.advance(WINDOW_LEFT);
+    await settled(auth);
+
+    expect(await auth.getToken()).toBe('token-2');
+    expect(client.logins).toBe(3);
+  });
+});
+
 describe('RestLoginClient', () => {
   let server: FakeCamusServer;
 
@@ -792,6 +981,33 @@ describe('RestLoginClient', () => {
     await expect(new RestLoginClient().login(server.endpoint, 'app', 'wrong', 5)).rejects.toMatchObject({
       code: 'CADB0516',
     });
+  });
+
+  it('reads the retry time of a refused login from the Retry-After header', async () => {
+    const refuse = (retryAfter: string): void => {
+      server.on('login', (_request, response) => {
+        response.setHeader('Retry-After', retryAfter);
+        respondJson(response, 429, { status: 'failed', code: 'CADB0518', message: 'Too many attempts' });
+      });
+    };
+
+    refuse('30');
+    await expect(new RestLoginClient().login(server.endpoint, 'app', 'secret', 5)).rejects.toMatchObject({
+      code: 'CADB0518',
+      message: 'Too many attempts',
+      retryAfterMs: 30_000,
+    });
+
+    // The date form, and any value that is not a positive whole number, are ignored.
+    for (const malformed of ['0', '-5', '1.5', 'Thu, 17 Dec 2026 12:00:00 GMT']) {
+      refuse(malformed);
+      const refusal: unknown = await new RestLoginClient()
+        .login(server.endpoint, 'app', 'secret', 5)
+        .catch((error: unknown) => error);
+
+      expect(refusal).toMatchObject({ code: 'CADB0518' });
+      expect(refusal).not.toHaveProperty('retryAfterMs');
+    }
   });
 
   it('presents the token when it revokes one', async () => {

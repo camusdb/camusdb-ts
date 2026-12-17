@@ -58,9 +58,10 @@ The links are absolute because npm shows this file as the package page.
 | [Reading data](https://github.com/camusdb/camusdb-ts/blob/main/docs/reading-data.md) | `query`, streaming, the query result cache |
 | [Writing data](https://github.com/camusdb/camusdb-ts/blob/main/docs/writing-data.md) | `execute`, `insert`, `RETURNING`, `ON CONFLICT`, `UPSERT` |
 | [Databases and DDL](https://github.com/camusdb/camusdb-ts/blob/main/docs/databases-and-ddl.md) | Databases, branches, schema statements, `TRUNCATE`, sequences |
+| [Schema editions](https://github.com/camusdb/camusdb-ts/blob/main/docs/schema-editions.md) | Two versions of a schema during a deploy, and database aliases |
 | [Transactions](https://github.com/camusdb/camusdb-ts/blob/main/docs/transactions.md) | Transactions, isolation, retries, pipelines, commit timestamp |
 | [Prepared statements](https://github.com/camusdb/camusdb-ts/blob/main/docs/prepared-statements.md) | Automatic and explicit preparation |
-| [C# extensions](https://github.com/camusdb/camusdb-ts/blob/main/docs/csharp-extensions.md) | Procedures, triggers, extension functions, inline functions |
+| [C# extensions](https://github.com/camusdb/camusdb-ts/blob/main/docs/csharp-extensions.md) | Procedures, triggers, extension functions, inline functions and procedures |
 | [Backups](https://github.com/camusdb/camusdb-ts/blob/main/docs/backups.md) | Online backups |
 | [Node stats](https://github.com/camusdb/camusdb-ts/blob/main/docs/node-stats.md) | Disk, CPU, and memory of a node |
 | [Errors and cancellation](https://github.com/camusdb/camusdb-ts/blob/main/docs/errors.md) | `CamusError`, error codes, `AbortSignal`, timeouts |

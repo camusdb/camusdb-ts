@@ -288,7 +288,7 @@ export interface TelemetryScope {
 
 /** What one operation reports about itself. */
 export interface OperationInit {
-  /** `SELECT`, `BEGIN`, `BATCH`, and so on. See `operationName`. */
+  /** `SELECT`, `BEGIN`, and so on. See `operationName`. */
   readonly operationName?: string | undefined;
 
   /** The table, when the driver knows it without a parse of the SQL text. */
@@ -300,8 +300,17 @@ export interface OperationInit {
    */
   readonly queryText?: string | undefined;
 
-  /** The statement count of a pipeline exchange. */
-  readonly batchSize?: number | undefined;
+  /**
+   * The statements of a pipeline send, which travel together under one span. They replace the fields
+   * above. The attributes follow the conventions for a batch:
+   *
+   * - `db.operation.name` is `BATCH`, followed by the operation of the statements when all of them have
+   *   the same one, as in `BATCH INSERT`.
+   * - `db.query.summary`, which is also the span name, adds each table that the statements name, once,
+   *   as in `BATCH INSERT orders order_lines`.
+   * - `db.query.text`, only with `traceQueryText`, is the statements, separated by `; `.
+   */
+  readonly statements?: readonly string[] | undefined;
 }
 
 /** The spans this driver started, so a retry adds its event only to one of them. */
@@ -419,14 +428,15 @@ export function startOperation(scope: TelemetryScope, init: OperationInit): Camu
   const otel = api();
   if (otel === undefined) return undefined;
 
+  const operation = init.statements === undefined ? init.operationName : batchOperationName(init.statements);
   const database = scope.statementDatabase.length > 0 ? scope.statementDatabase : undefined;
   const target = init.collection ?? database;
   const name =
-    init.operationName === undefined
+    operation === undefined
       ? (target ?? SYSTEM_NAME)
       : target === undefined
-        ? init.operationName
-        : `${init.operationName} ${target}`;
+        ? operation
+        : `${operation} ${target}`;
 
   const span = tracerFor(otel).startSpan(name, { kind: otel.SpanKind.CLIENT }, otel.context.active());
 
@@ -435,41 +445,66 @@ export function startOperation(scope: TelemetryScope, init: OperationInit): Camu
   if (span.isRecording()) {
     span.setAttribute('db.system.name', SYSTEM_NAME);
     if (database !== undefined) span.setAttribute('db.namespace', database);
-    if (init.operationName !== undefined) span.setAttribute('db.operation.name', init.operationName);
-    setTarget(span, init);
-    if (init.batchSize !== undefined && init.batchSize > 0) {
-      span.setAttribute('db.operation.batch.size', init.batchSize);
+    if (operation !== undefined) span.setAttribute('db.operation.name', operation);
+    setTarget(span, operation, tablesOf(init));
+    if (init.statements !== undefined && init.statements.length > 0) {
+      span.setAttribute('db.operation.batch.size', init.statements.length);
     }
-    if (init.queryText !== undefined) {
-      if (scope.config.traceQueryText === CamusQueryTextMode.Raw) {
-        span.setAttribute('db.query.text', truncateQueryText(init.queryText));
-      } else if (scope.config.traceQueryText === CamusQueryTextMode.Sanitized) {
-        span.setAttribute('db.query.text', truncateQueryText(sanitizeQueryText(init.queryText)));
-      }
-    }
+    const queryText = recordedQueryText(init, scope.config.traceQueryText);
+    if (queryText !== undefined) span.setAttribute('db.query.text', queryText);
     span.setAttribute('camusdb.transport', scope.config.protocol);
   }
 
-  return new CamusOperation(otel, span, performance.now(), database, init.operationName);
+  return new CamusOperation(otel, span, performance.now(), database, operation);
 }
 
 /**
- * Sets the table attributes of a sampled span from the tables its SQL text names:
- * `db.collection.name` when it names one, and `db.query.summary`, which also becomes the span name,
- * when it names any. A typed insert passes its table as `collection`. The text is read only for a
- * sampled span, so an unsampled one costs nothing.
+ * The operation name of a pipeline send: `BATCH`, followed by the operation of its statements when all
+ * of them have the same known one.
  */
-function setTarget(span: OtelSpan, init: OperationInit): void {
-  const tables =
-    init.collection !== undefined
-      ? [init.collection]
-      : init.queryText !== undefined
-        ? queryTables(init.queryText)
-        : [];
+function batchOperationName(statements: readonly string[]): string {
+  const names = new Set(statements.map(operationName));
+  const [common] = names;
 
+  return names.size === 1 && common !== undefined ? `BATCH ${common}` : 'BATCH';
+}
+
+/**
+ * The tables an operation names, each once, in the order it names them. A typed insert passes its table
+ * as `collection`. The SQL is read only for a sampled span, so an unsampled one costs nothing.
+ */
+function tablesOf(init: OperationInit): string[] {
+  if (init.statements !== undefined) return [...new Set(init.statements.flatMap(queryTables))];
+  if (init.collection !== undefined) return [init.collection];
+
+  return init.queryText !== undefined ? queryTables(init.queryText) : [];
+}
+
+/**
+ * The `db.query.text` of an operation, or `undefined` when it has no SQL or the mode is off. Each
+ * statement of a pipeline send is sanitized on its own, so a comment at the end of one cannot hide the
+ * next one.
+ */
+function recordedQueryText(init: OperationInit, mode: CamusQueryTextMode): string | undefined {
+  if (mode === CamusQueryTextMode.Off) return undefined;
+
+  const texts = init.statements ?? (init.queryText === undefined ? [] : [init.queryText]);
+
+  if (texts.length === 0) return undefined;
+
+  return truncateQueryText(
+    (mode === CamusQueryTextMode.Sanitized ? texts.map(sanitizeQueryText) : texts).join('; '),
+  );
+}
+
+/**
+ * Sets the table attributes of a sampled span: `db.collection.name` when the operation names one table,
+ * and `db.query.summary`, which also becomes the span name, when it names any.
+ */
+function setTarget(span: OtelSpan, operation: string | undefined, tables: readonly string[]): void {
   if (tables.length === 1) span.setAttribute('db.collection.name', tables[0]!);
 
-  const summary = querySummary(init.operationName, tables);
+  const summary = querySummary(operation, tables);
 
   if (summary !== undefined) {
     span.setAttribute('db.query.summary', summary);

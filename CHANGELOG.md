@@ -5,6 +5,54 @@ Every notable change to this package is written here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the version
 numbers follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.18.0] — 2026-12-17
+
+### Added
+
+- Inline procedures (server 0.20.1): `CREATE [OR REPLACE] PROCEDURE`, `DROP PROCEDURE` and
+  `ALTER PROCEDURE` go to the DDL route, and a pipeline refuses them with the other DDL. `call` accepts
+  a procedure name between backticks, for a name that is a keyword: `` client.call('`order`') `` sends
+  `` CALL `order`() ``. Before, it threw `TypeError`. The .NET driver has the same change in 0.20.1
+  (26dd416).
+- `CamusError.retryAfterMs`: the time that the server asks the caller to wait, in milliseconds. The
+  server sends it with a login that its rate limit refused (`CADB0518`), as the `camus-retry-after-ms`
+  gRPC trailer or the HTTP `Retry-After` header. Other errors do not have it.
+- The span of a pipeline send names the work: `BATCH INSERT orders order_lines` in the span name and
+  `db.query.summary`, `BATCH INSERT` in `db.operation.name` when all statements have the same
+  operation, and `db.collection.name` when they name one table. With `traceQueryText`, `db.query.text`
+  has the statements. `camusdb.pipeline.exchanges` gives the number of round trips. The .NET driver has
+  the same change in 0.21.1 (c0777c1).
+- [Schema editions](docs/schema-editions.md) describes schema editions (`Database=shop@v2`) and database
+  aliases. [C# extensions](docs/csharp-extensions.md) has the sections "Inline procedures" and "Who can
+  call".
+
+### Changed
+
+- A login that the rate limit refused is not sent again before its retry time. Until then, a statement
+  that needs a token fails at once with `CADB0518` and the remaining `retryAfterMs`. Before, each
+  statement sent four logins or more, the server counted each one, and the refusals continued while
+  statements arrived. The driver waits 2 minutes at most, and a call to `login` ends the wait. A
+  refusal with no retry time (a busy server) still gets three quick tries. The .NET driver has the same
+  change in 0.20.1 (a1e06a3).
+- A background renewal that the rate limit refused waits for the retry time, when that is longer than
+  5 seconds.
+- `createDatabase`, `dropDatabase` and `createBranchDatabase` refuse the name of a schema edition, such
+  as `shop@v2`, with `CADB0400`, and send nothing. The message gives the database name to use. The .NET
+  driver has the same change in 0.21.3 (f28be13).
+- The `db.operation.name` of a pipeline send is `BATCH UPDATE`, not `BATCH`, when all its statements
+  have the same operation. This also changes that attribute on `db.client.operation.duration`, so check
+  the dashboards that filter by `BATCH`.
+
+### Fixed
+
+- Over gRPC, a `rollback` whose signal is already aborted still goes to the server. Before, the driver
+  sent nothing, and the transaction kept its locks until the server ended it as idle. The caller still
+  gets the abort error at once. The .NET driver has the same fix in 0.21.2 (c0210ca).
+- Over gRPC, a rollback whose caller stopped waiting before the write no longer keeps a retired stream
+  open until `streamDrainTimeoutMs`.
+- [Databases and DDL](docs/databases-and-ddl.md) said that the server setting
+  `transactional_ddl_enabled` is off by default. It is on by default since 2026-11-29.
+
 ## [0.17.0] — 2026-12-05
 
 ### Added

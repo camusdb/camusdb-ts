@@ -522,8 +522,8 @@ export class CamusClient implements AsyncDisposable {
   }
 
   /**
-   * Runs a procedure that a C# extension on the server defines, and reports how many rows the
-   * procedure's SQL changed.
+   * Runs a procedure on the server, and reports how many rows the procedure's SQL changed. It is a
+   * procedure of a C# extension, or an inline procedure that `CREATE PROCEDURE` made.
    *
    * ```ts
    * const { affectedRows } = await client.call('transfer', { from: 'alice', to: 'bob', amount: 30 });
@@ -537,7 +537,8 @@ export class CamusClient implements AsyncDisposable {
    * given.
    *
    * @throws {TypeError} when `procedure` is not a plain identifier: a letter or `_`, then letters,
-   * digits, or `_`. The driver sends nothing.
+   * digits, or `_`. A name that is a keyword goes between backticks, as in `` '`order`' ``. The driver
+   * sends nothing.
    */
   async call(
     procedure: string,
@@ -921,11 +922,16 @@ export class CamusClient implements AsyncDisposable {
    *
    * With no name, it creates the client's database, and it rejects with `Database is required.`
    * when the configuration names none.
+   *
+   * @throws {CamusError} `CADB0400` when the name selects a schema edition (`shop@v2`). The driver sends
+   * nothing.
    */
   async createDatabase(
     database: string = this.runtime.database,
     options: { ifNotExists?: boolean; signal?: AbortSignal } = {},
   ): Promise<void> {
+    refuseEditionName(database, 'CREATE DATABASE');
+
     const ifNotExists = options.ifNotExists === true;
 
     const create = async (): Promise<void> => {
@@ -955,11 +961,16 @@ export class CamusClient implements AsyncDisposable {
   /**
    * Drops a database and everything in it. With no name, it drops the client's database, and it
    * rejects with `Database is required.` when the configuration names none.
+   *
+   * @throws {CamusError} `CADB0400` when the name selects a schema edition (`shop@v2`). The driver sends
+   * nothing.
    */
   async dropDatabase(
     database: string = this.runtime.database,
     options: { signal?: AbortSignal } = {},
   ): Promise<void> {
+    refuseEditionName(database, 'DROP DATABASE');
+
     return this.runtime.transport.dropDatabase(
       this.runtime.nextEndpoint(),
       database,
@@ -971,12 +982,18 @@ export class CamusClient implements AsyncDisposable {
   /**
    * Creates a copy-on-write branch of a database. It is the same operation as
    * `CREATE DATABASE branch BRANCH FROM source`.
+   *
+   * @throws {CamusError} `CADB0400` when a name selects a schema edition (`shop@v2`). The driver sends
+   * nothing.
    */
-  createBranchDatabase(
+  async createBranchDatabase(
     branchName: string,
     sourceDatabaseName: string,
     options: { ifNotExists?: boolean; signal?: AbortSignal } = {},
   ): Promise<void> {
+    refuseEditionName(branchName, 'CREATE DATABASE');
+    refuseEditionName(sourceDatabaseName, 'CREATE DATABASE');
+
     return this.withTransientRetry(
       () =>
         this.runtime.transport.createBranchDatabase(
@@ -1319,6 +1336,27 @@ export class CamusClient implements AsyncDisposable {
       }
     }
   }
+}
+
+/**
+ * Refuses a `database@edition` name in a call that creates or drops a database. A request selects a
+ * schema edition with that form, so a client's database can hold it, but the name of a database cannot
+ * hold `@`. The server refuses the name too. Its answer does not name the cause, and over gRPC, where
+ * the call is a SQL statement, it is a syntax error.
+ *
+ * The name is refused and not cut at the `@`. An edition is one version of the schema, and a drop
+ * removes the database with every edition, so the caller must name the database.
+ */
+function refuseEditionName(database: string, statement: string): void {
+  const separator = database.indexOf('@');
+
+  if (separator < 0) return;
+
+  throw new CamusError(
+    CamusErrorCode.InvalidParameter,
+    `${statement} takes the name of a database, and '${database}' names a schema edition. ` +
+      `Use the database name '${database.slice(0, separator)}'.`,
+  );
 }
 
 /**

@@ -9,7 +9,7 @@ import type { CamusEndpointPool } from '../endpoint-pool.js';
 import { CamusError } from '../errors.js';
 import { CamusErrorCode } from '../error-codes.js';
 import { parseLossless, stringifyLossless } from '../json.js';
-import { sanitizeErrorText } from './error-text.js';
+import { readRetryAfterMs, sanitizeErrorText } from './error-text.js';
 
 /** How one HTTP call is made. */
 export interface HttpRequestInit {
@@ -189,7 +189,7 @@ export async function sendJson<T>(
 ): Promise<T> {
   const { response, text } = await sendHttpText(pool, init);
 
-  if (!response.ok) throw translateErrorBody(response.status, text);
+  if (!response.ok) throw translateErrorBody(response, text);
 
   if (text.length === 0) {
     throw new CamusError(CamusErrorCode.Generic, 'Empty result returned');
@@ -215,8 +215,11 @@ export async function sendJson<T>(
  * and finally to the status line. Every message the far end supplied goes through
  * `sanitizeErrorText` first: the text ends in an exception that applications log verbatim, and
  * none of it is this driver's.
+ *
+ * The `Retry-After` header, in its seconds form, becomes `CamusError.retryAfterMs`. The server sends
+ * it on a login that its rate limit refused.
  */
-export function translateErrorBody(status: number, text: string): CamusError {
+export function translateErrorBody(response: Response, text: string): CamusError {
   if (text.length > 0) {
     try {
       const body = parseLossless(text);
@@ -228,6 +231,7 @@ export function translateErrorBody(status: number, text: string): CamusError {
           return new CamusError(
             typeof record.code === 'string' ? record.code : CamusErrorCode.Generic,
             sanitizeErrorText(typeof record.message === 'string' ? record.message : ''),
+            { retryAfterMs: readRetryAfterMs(response.headers.get('retry-after'), 1000) },
           );
         }
       }
@@ -238,7 +242,10 @@ export function translateErrorBody(status: number, text: string): CamusError {
     return new CamusError(CamusErrorCode.Generic, sanitizeErrorText(text));
   }
 
-  return new CamusError(CamusErrorCode.Generic, `The server answered HTTP ${String(status)} with no body.`);
+  return new CamusError(
+    CamusErrorCode.Generic,
+    `The server answered HTTP ${String(response.status)} with no body.`,
+  );
 }
 
 /**

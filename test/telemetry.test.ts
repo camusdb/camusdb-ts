@@ -571,6 +571,59 @@ describe('spans', () => {
     ]);
   });
 
+  it('names a BATCH span after the operation and the tables of its statements', async () => {
+    routes();
+
+    const run = async (overrides: Record<string, unknown>, statements: readonly string[]): Promise<void> => {
+      const pipeline = (await client(overrides).beginTransaction({ deferBegin: true })).pipeline();
+
+      for (const sql of statements) void pipeline.execute(sql);
+
+      await pipeline.commit();
+    };
+
+    await run({ traceQueryText: 'sanitized' }, [
+      "INSERT INTO orders (id) VALUES ('a') -- the order",
+      "INSERT INTO order_lines (id) VALUES ('b')",
+      "INSERT INTO order_lines (id) VALUES ('c')",
+    ]);
+    await run({ traceQueryText: true }, ['UPDATE t SET n = 1', 'DELETE FROM t WHERE n = 2']);
+    await run({}, ['UPDATE t SET n = 1', 'MYSTERY t']);
+    await run({ traceQueryText: true }, []);
+
+    expect(spans.map((span) => span.name)).toEqual([
+      'BATCH INSERT orders order_lines',
+      'BATCH t',
+      'BATCH t',
+      `BATCH ${database()}`,
+    ]);
+    expect(spans[0]!.attributes).toMatchObject({
+      'db.operation.name': 'BATCH INSERT',
+      'db.operation.batch.size': 3,
+      'db.query.summary': 'BATCH INSERT orders order_lines',
+    });
+    expect(spans[0]!.attributes).not.toHaveProperty('db.collection.name');
+    expect(String(spans[0]!.attributes['db.query.text']).replace(/\s+;/g, ';')).toBe(
+      'INSERT INTO orders (id) VALUES (?); INSERT INTO order_lines (id) VALUES (?); ' +
+        'INSERT INTO order_lines (id) VALUES (?)',
+    );
+    expect(spans[1]!.attributes).toMatchObject({
+      'db.operation.name': 'BATCH',
+      'db.collection.name': 't',
+      'db.query.text': 'UPDATE t SET n = 1; DELETE FROM t WHERE n = 2',
+    });
+    expect(spans[2]!.attributes).not.toHaveProperty('db.query.text');
+
+    // A commit alone has no statement to name, count or record.
+    expect(spans[3]!.attributes['db.operation.name']).toBe('BATCH');
+    expect(spans[3]!.attributes).not.toHaveProperty('db.operation.batch.size');
+    expect(spans[3]!.attributes).not.toHaveProperty('db.query.text');
+
+    expect(
+      measured('db.client.operation.duration').map((duration) => duration.attributes['db.operation.name']),
+    ).toEqual(['BATCH INSERT', 'BATCH', 'BATCH', 'BATCH']);
+  });
+
   it('records one BATCH span for a pipeline exchange', async () => {
     routes();
 
@@ -583,11 +636,14 @@ describe('spans', () => {
     await pipeline.commit();
 
     expect(spans).toHaveLength(1);
-    expect(spans[0]!.name).toBe(`BATCH ${database()}`);
+    expect(spans[0]!.name).toBe('BATCH UPDATE t');
     expect(spans[0]!.attributes).toMatchObject({
-      'db.operation.name': 'BATCH',
+      'db.operation.name': 'BATCH UPDATE',
+      'db.collection.name': 't',
       'db.operation.batch.size': 2,
       'camusdb.pipeline.commit': true,
+      // REST sends one step at a time: the BEGIN, the two statements and the COMMIT.
+      'camusdb.pipeline.exchanges': 4,
     });
   });
 

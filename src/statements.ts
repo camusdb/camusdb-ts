@@ -72,6 +72,12 @@ const DDL_PREFIXES = [
   'CREATE OR REPLACE FUNCTION',
   'DROP FUNCTION',
   'ALTER FUNCTION',
+  // Inline procedures, whose C# body is dollar-quoted text, as for a function. ALTER PROCEDURE is the
+  // OWNER TO form. CALL is not here: it runs a procedure and is a write. See `DML_PREFIXES`.
+  'CREATE PROCEDURE',
+  'CREATE OR REPLACE PROCEDURE',
+  'DROP PROCEDURE',
+  'ALTER PROCEDURE',
 ];
 
 /**
@@ -82,7 +88,7 @@ const DDL_PREFIXES = [
  * `RETURNING` it would run without the autocommit options and report no row count. `UPSERT` is not a
  * reserved word, but no other statement starts with it.
  *
- * `CALL` runs a procedure that a C# extension on the server defines. The server runs it only on the
+ * `CALL` runs a procedure of a C# extension, or an inline procedure. The server runs it only on the
  * non-query route, and answers it with an affected-row count and no result set, as it does a write
  * without `RETURNING`.
  */
@@ -139,24 +145,27 @@ export function isWriteReturning(sql: string): boolean {
 }
 
 /**
- * Composes `CALL name(@a, @b, ...)` for a procedure that a C# extension on the server defines.
+ * Composes `CALL name(@a, @b, ...)` for a procedure on the server: a procedure of a C# extension, or an
+ * inline procedure that `CREATE PROCEDURE` made.
  *
  * The arguments follow the order of the parameter object's keys, because a procedure takes its
  * arguments by position. A key that is a whole number, such as `'0'`, comes first in JavaScript
- * whatever its place in the object literal, so use names. The server reads the procedure name only
- * as a plain identifier, so any other name is refused here, before a request. The parameter names
- * become SQL text too, so each one must be a placeholder the server reads as one token.
+ * whatever its place in the object literal, so use names. A procedure name is a plain identifier. The
+ * server reads it as written, or between backticks when it is a keyword (``CALL `order`()``, server
+ * 0.20.1 and later), so the name goes out in the form the caller gave. Any other text is refused
+ * here, before a request. The parameter names become SQL text too, so each one must be a placeholder
+ * the server reads as one token.
  *
- * @throws {TypeError} when the procedure name is not a plain identifier.
+ * @throws {TypeError} when the procedure name is not a plain identifier, alone or between backticks.
  * @throws {CamusError} `InvalidParameter` when a parameter name is empty or is not a placeholder.
  */
 export function callStatement(procedure: string, parameters?: Parameters): string {
   const name = procedure.trim();
 
-  if (!isPlainIdentifier(name)) {
+  if (!isPlainIdentifier(name) && !isDelimitedPlainIdentifier(name)) {
     throw new TypeError(
       `'${name}' is not a procedure name. The procedure name must be a plain identifier: a letter ` +
-        "or '_', then letters, digits, or '_'.",
+        "or '_', then letters, digits, or '_'. Put a name that is a keyword between backticks, as in `order`.",
     );
   }
 
@@ -181,6 +190,13 @@ export function callStatement(procedure: string, parameters?: Parameters): strin
   });
 
   return `CALL ${name}(${placeholders.join(', ')})`;
+}
+
+/** True for a plain identifier between backticks, the form of a procedure name that is a keyword. */
+function isDelimitedPlainIdentifier(name: string): boolean {
+  return (
+    name.length > 2 && name.startsWith('`') && name.endsWith('`') && isPlainIdentifier(name.slice(1, -1))
+  );
 }
 
 /** True when the statement may be registered as a prepared statement. */

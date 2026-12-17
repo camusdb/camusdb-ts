@@ -20,6 +20,7 @@ try {
 
 - Use `code` in your logic. The message text can change.
 - `CamusErrorCode` names the codes that the driver uses. Other codes from the server come to you unchanged.
+- `retryAfterMs` is the time in milliseconds that the server asks you to wait before you send the same request again. Most errors do not have it. The server sends it when the [login rate limit](authentication.md#the-login-rate-limit) refuses a login (`CADB0518`).
 - The driver cleans each message from the server: it masks text that looks like a credential, changes control characters to spaces, and limits the length.
 
 | Code | Meaning |
@@ -47,5 +48,7 @@ await client.query('SELECT * FROM robots', undefined, {
 ```
 
 When you cancel, the driver throws the abort error as it is. It does not mark the node as unreachable.
+
+A `rollback` with a signal that is already aborted throws the abort error. Over gRPC, the driver still sends the rollback, so the server releases the locks of the transaction. Over REST, the driver sends nothing, and the server rolls back the idle transaction later. To roll back after a cancel, call `rollback()` with no signal.
 
 `commit` and `rollback` wait for their answer at least 20 seconds, also when `timeoutSeconds` is lower. When the answer does not arrive, you get `CADB0509`, not a timeout, because the server can still commit. See [Unknown commit result](transactions.md#unknown-commit-result).

@@ -801,6 +801,42 @@ describe('databases', () => {
     );
   });
 
+  it('refuses the name of a schema edition before it sends anything', async () => {
+    const edition = new CamusClient({ endpoint: server.endpoint, database: 'shop@v2', timeoutSeconds: 5 });
+    const refusal = (statement: string, name = 'shop@v2'): Record<string, string> => ({
+      code: 'CADB0400',
+      message:
+        `${statement} takes the name of a database, and '${name}' names a schema edition. ` +
+        "Use the database name 'shop'.",
+    });
+
+    await expect(edition.createDatabase()).rejects.toMatchObject(refusal('CREATE DATABASE'));
+    await expect(edition.dropDatabase()).rejects.toMatchObject(refusal('DROP DATABASE'));
+    await expect(client().createDatabase('shop@v2', { ifNotExists: true })).rejects.toMatchObject(
+      refusal('CREATE DATABASE'),
+    );
+    await expect(client().dropDatabase('shop@')).rejects.toMatchObject(refusal('DROP DATABASE', 'shop@'));
+    await expect(client().createBranchDatabase('shop@v2', 'root')).rejects.toMatchObject(
+      refusal('CREATE DATABASE'),
+    );
+    await expect(client().createBranchDatabase('child', 'shop@v2')).rejects.toMatchObject(
+      refusal('CREATE DATABASE'),
+    );
+
+    expect(server.requests).toHaveLength(0);
+  });
+
+  it('sends the edition of its database with a statement', async () => {
+    server.json('execute-sql-non-query', { status: 'ok', rows: 1 });
+
+    const subject = client();
+
+    subject.changeDatabase('shop@v2');
+    await subject.execute('UPDATE t SET n = 1');
+
+    expect(server.requestsTo('execute-sql-non-query')[0]!.body).toMatchObject({ databaseName: 'shop@v2' });
+  });
+
   it('retries a creation that collided transiently', async () => {
     server.on('create-db', (_request, response, callNumber) => {
       if (callNumber < 3) {

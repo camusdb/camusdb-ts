@@ -18,9 +18,25 @@ export class CamusError extends Error {
 
   readonly code: string;
 
-  constructor(code: string, message: string, options?: { cause?: unknown }) {
+  /**
+   * How long, in milliseconds, the server asked the caller to wait before it sends the same request
+   * again. It is not set when the server gave no time. The server sets it on a login that its rate
+   * limit refused (`CADB0518`): the time until the window that refused the login starts again. A login
+   * sent sooner is refused again. It arrives as the `camus-retry-after-ms` gRPC trailer or as the
+   * HTTP `Retry-After` header.
+   */
+  declare readonly retryAfterMs?: number;
+
+  constructor(
+    code: string,
+    message: string,
+    options?: { cause?: unknown; retryAfterMs?: number | undefined },
+  ) {
     super(message, options);
     this.code = code;
+
+    // Set only when there is one, so that a log of any other error does not show an empty field.
+    if (options?.retryAfterMs !== undefined) this.retryAfterMs = options.retryAfterMs;
 
     // Keeps `instanceof` working when the package is compiled down to ES5 by a consumer's bundler.
     Object.setPrototypeOf(this, new.target.prototype);

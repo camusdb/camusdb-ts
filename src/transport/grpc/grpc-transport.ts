@@ -22,7 +22,7 @@ import { CamusIsolationLevel, CamusLocking, CamusTransactionMode } from '../../o
 import { bindPositional } from '../../prepared/binder.js';
 import type { CamusResultSet } from '../../result-set.js';
 import type { CamusRowSource } from '../../row-source.js';
-import { sanitizeErrorText } from '../error-text.js';
+import { readRetryAfterMs, sanitizeErrorText } from '../error-text.js';
 import {
   createBranchDatabaseSql,
   createDatabaseSql,
@@ -1337,7 +1337,10 @@ function translateStatus(error: GrpcStatusError): CamusError {
   const message = readMetadata(error, 'camus-error-message');
 
   if (code !== undefined && code.length > 0) {
-    return new CamusError(code, sanitizeErrorText(message ?? ''), { cause: error });
+    return new CamusError(code, sanitizeErrorText(message ?? ''), {
+      cause: error,
+      retryAfterMs: readRetryAfterMs(readMetadata(error, 'camus-retry-after-ms'), 1),
+    });
   }
 
   // Sanitized for the same reason a REST body is: this text is written by the far end and is

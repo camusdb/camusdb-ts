@@ -156,11 +156,12 @@ export class CamusPipeline {
   }
 
   /**
-   * Queues `CALL procedure(@a, @b, ...)` for a procedure that a C# extension on the server defines,
+   * Queues `CALL procedure(@a, @b, ...)` for a procedure of a C# extension or an inline procedure,
    * and reports the promise for the number of rows that the procedure's SQL changed. The arguments
    * follow the order of the parameter object's keys, as in `CamusClient.call`.
    *
-   * @throws {TypeError} at once, when `procedure` is not a plain identifier.
+   * @throws {TypeError} at once, when `procedure` is not a plain identifier, alone or between
+   * backticks.
    * @throws {CamusError} at once, while a send is in progress.
    */
   call(procedure: string, parameters?: Parameters): Promise<ExecuteResult> {
@@ -245,9 +246,11 @@ export class CamusPipeline {
     this.sending = true;
 
     try {
-      // One span for the exchange. Its statements get no spans of their own: they travel together,
-      // and the server answers them together.
-      await traced(this.runtime, { operationName: 'BATCH', batchSize: batch.length }, (operation) => {
+      // One span for the send. Its statements get no spans of their own: they travel together, and
+      // the server answers them together. The span names their operation and their tables.
+      const statements = batch.map((statement) => statement.sql);
+
+      await traced(this.runtime, { statements }, (operation) => {
         operation?.setAttribute('camusdb.pipeline.commit', commit);
 
         return this.exchange(batch, commit, signal, operation);
@@ -330,6 +333,9 @@ export class CamusPipeline {
       });
 
       this.exchangesValue += result.exchanges;
+
+      // 1 when the send travelled as one exchange. More when the transport sent one step at a time.
+      operation?.setAttribute('camusdb.pipeline.exchanges', result.exchanges);
 
       if (claim !== undefined) {
         if (result.started !== undefined) {

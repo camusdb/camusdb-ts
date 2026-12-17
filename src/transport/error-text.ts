@@ -82,6 +82,20 @@ export function envelopeError(
   return new CamusError(code, message.length > 0 ? message : fallbackMessage);
 }
 
+/**
+ * Reads a time to wait that a server sent as text: a whole, positive number of `unitMs`
+ * milliseconds. Any other value is ignored, so a malformed header leaves the error as it would be
+ * without one. That includes the date form of the HTTP `Retry-After` header, which the server does
+ * not send.
+ */
+export function readRetryAfterMs(value: string | null | undefined, unitMs: number): number | undefined {
+  if (value === null || value === undefined || !/^\d+$/.test(value)) return undefined;
+
+  const milliseconds = Number(value) * unitMs;
+
+  return milliseconds > 0 && Number.isSafeInteger(milliseconds) ? milliseconds : undefined;
+}
+
 function matchSecretPrefix(lowercase: string, index: number): number | undefined {
   for (const prefix of SECRET_PREFIXES) {
     if (lowercase.startsWith(prefix, index)) return prefix.length;

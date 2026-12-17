@@ -223,7 +223,7 @@ export class RestTransport implements CamusTransport {
       signal: request.signal,
     });
 
-    if (!response.ok) throw translateErrorBody(response.status, text);
+    if (!response.ok) throw translateErrorBody(response, text);
 
     let body: unknown;
 
@@ -274,7 +274,7 @@ export class RestTransport implements CamusTransport {
       // before the first line. A conflict that surfaces after rows start flowing is reported by the
       // NDJSON trailer instead, and raised from the read that reaches it.
       if (!response.ok) {
-        throw translateErrorBody(response.status, await readBody(response, undefined, signal));
+        throw translateErrorBody(response, await readBody(response, undefined, signal));
       }
     } finally {
       release();

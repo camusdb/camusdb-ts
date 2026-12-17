@@ -20,6 +20,7 @@ client.changeDatabase('analytics'); // sends nothing
 - A database must exist before you use it.
 - When many clients create databases at the same time, the server can refuse one for a short time. The driver retries this.
 - With `ifNotExists`, a database that another client created at the same time is a success.
+- `createDatabase`, `dropDatabase` and `createBranchDatabase` take the name of a database. A name that selects a [schema edition](schema-editions.md), such as `shop@v2`, fails with `CADB0400`, and the driver sends nothing. A drop removes the database with all its editions, so the call must name the database.
 
 ### A client without a database
 
@@ -70,6 +71,7 @@ The driver reads these first words as DDL:
 - `CREATE TRIGGER`, `DROP TRIGGER`
 - `CREATE EXTENSION`, `ALTER EXTENSION`, `DROP EXTENSION`
 - `CREATE FUNCTION`, `CREATE OR REPLACE FUNCTION`, `ALTER FUNCTION`, `DROP FUNCTION`
+- `CREATE PROCEDURE`, `CREATE OR REPLACE PROCEDURE`, `ALTER PROCEDURE`, `DROP PROCEDURE`
 
 `REFRESH MATERIALIZED VIEW` is a write, not DDL.
 
@@ -77,7 +79,7 @@ A [pipeline](transactions.md#pipelines) refuses DDL.
 
 ## DDL in a transaction
 
-`executeDdl` and `execute` with a `transaction` option send the transaction with the statement. The server setting `transactional_ddl_enabled` decides what the statement does. The server got this setting on 2026-11-22, and it is off by default:
+`executeDdl` and `execute` with a `transaction` option send the transaction with the statement. The server setting `transactional_ddl_enabled` decides what the statement does. The server got this setting on 2026-11-22. It is on by default since 2026-11-29:
 
 - **Setting off, or an older server.** The statement commits at once, in a transaction of its own. A later `rollback` does not undo it.
 - **Setting on.** The statement becomes part of the transaction. The later statements of the transaction see the change. `commit` makes the change visible together with the rows. `rollback` undoes both.
@@ -97,7 +99,7 @@ With the setting on, the server refuses some statements in a transaction with `C
 
 - `CREATE INDEX`, `ADD UNIQUE` and `ADD PRIMARY KEY`, unless the transaction created the table and wrote no rows to it.
 - `ADD COLUMN` with `NOT NULL`, a default or an identity, with the same exception. A nullable `ADD COLUMN` with no default runs on any table.
-- Foreign keys, check constraints, `DROP CONSTRAINT`, `SET NOT NULL`, `DROP NOT NULL`, `SET STORAGE`, sequences, triggers, functions, extensions and materialized views.
+- Foreign keys, check constraints, `DROP CONSTRAINT`, `SET NOT NULL`, `DROP NOT NULL`, `SET STORAGE`, sequences, triggers, functions, procedures, extensions and materialized views.
 
 Other errors to expect with the setting on:
 

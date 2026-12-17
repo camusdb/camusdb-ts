@@ -60,7 +60,11 @@ describe('CALL classification', () => {
     'DROP FUNCTION IF EXISTS slugify',
     'ALTER FUNCTION slugify OWNER TO alice',
     '  create  or replace\nfunction f() RETURNS INT64 LANGUAGE csharp AS $$ return 1; $$',
-  ])('routes extension and inline function DDL %j to the DDL route', (sql) => {
+    'CREATE PROCEDURE log_it(note STRING) LANGUAGE csharp AS $$\n    await Sql.Set("n", note).ExecuteAsync("INSERT INTO notes (note) VALUES (@n)");\n$$',
+    'CREATE OR REPLACE PROCEDURE `order`() LANGUAGE csharp AS $p$ $p$',
+    'DROP PROCEDURE IF EXISTS log_it',
+    'ALTER PROCEDURE log_it OWNER TO alice',
+  ])('routes extension, inline function and inline procedure DDL %j to the DDL route', (sql) => {
     expect(isDdlStatement(sql)).toBe(true);
     expect(isPreparableStatement(sql)).toBe(false);
   });
@@ -69,6 +73,8 @@ describe('CALL classification', () => {
     expect(isDdlStatement('SELECT slugify(title) FROM posts')).toBe(false);
     expect(isDdlStatement('SHOW FUNCTIONS')).toBe(false);
     expect(isDdlStatement('SHOW CREATE FUNCTION slugify')).toBe(false);
+    expect(isDdlStatement('SHOW PROCEDURES')).toBe(false);
+    expect(isDdlStatement('SHOW CREATE PROCEDURE log_it')).toBe(false);
   });
 });
 
@@ -84,12 +90,29 @@ describe('callStatement', () => {
     expect(callStatement('refresh_totals', {})).toBe('CALL refresh_totals()');
   });
 
-  it.each(["transfer('a', 'b', 1)", 'CALL transfer', '`transfer`', '', '1transfer', 'trans-fer', 'café'])(
-    'refuses %j, which is not a procedure name',
-    (text) => {
-      expect(() => callStatement(text)).toThrow(TypeError);
-    },
-  );
+  it('keeps the backticks of a name that is a keyword', () => {
+    expect(callStatement('`order`', { id: 1 })).toBe('CALL `order`(@id)');
+    expect(callStatement(' `transfer` ')).toBe('CALL `transfer`()');
+  });
+
+  it.each([
+    "transfer('a', 'b', 1)",
+    'CALL transfer',
+    '',
+    '1transfer',
+    'trans-fer',
+    'café',
+    '`',
+    '``',
+    '`order',
+    'order`',
+    '`trans-fer`',
+    '`1transfer`',
+    '``order``',
+    '`a`(); DROP TABLE t; CALL `b`',
+  ])('refuses %j, which is not a procedure name', (text) => {
+    expect(() => callStatement(text)).toThrow(TypeError);
+  });
 
   it('refuses an empty parameter name', () => {
     expect(() => callStatement('transfer', { '': 1 })).toThrow(expect.objectContaining({ code: 'CADB0400' }));
@@ -238,6 +261,22 @@ describe('CALL over REST', () => {
 
     expect(server.callCount('execute-sql-ddl')).toBe(2);
     expect(server.callCount('execute-sql-non-query')).toBe(0);
+  });
+
+  it('creates, calls and drops an inline procedure whose name is a keyword', async () => {
+    const camus = client();
+    const create =
+      'CREATE PROCEDURE `order`(id INT64) LANGUAGE csharp AS $$\n    await Sql.Set("i", id).ExecuteAsync("DELETE FROM t WHERE id = @i");\n$$';
+
+    await expect(camus.execute(create)).resolves.toEqual({ affectedRows: 0 });
+    await camus.call('`order`', { id: 7 });
+    await camus.execute('DROP PROCEDURE `order`');
+
+    const sqlOf = (path: string): unknown[] =>
+      server.requestsTo(path).map((request) => (request.body as Record<string, unknown>).sql);
+
+    expect(sqlOf('execute-sql-ddl')).toEqual([create, 'DROP PROCEDURE `order`']);
+    expect(sqlOf('execute-sql-non-query')).toEqual(['CALL `order`(@id)']);
   });
 
   it('sends inline function and extension DDL from execute to the DDL route', async () => {

@@ -25,15 +25,15 @@ The driver makes one client span for each of these operations:
 - A statement: `query` (also `queryOne`, `scalar`, and `nextSequenceValue`), `queryStream`, `execute`, `executeDdl`, `evictCache`, and `evictAllCache`.
 - `insert`.
 - `BEGIN`, `COMMIT`, and `ROLLBACK`. The retries of an unknown commit (`CADB0509`, or an answer that did not arrive) are `camusdb.retry` events on one `COMMIT` span.
-- A pipeline send, as a `BATCH` span with `db.operation.batch.size` and `camusdb.pipeline.commit`.
+- A pipeline send, as one `BATCH` span. See [Pipeline spans](#pipeline-spans).
 
-The span name is the `db.query.summary`, for example `SELECT orders customers`. When the statement names no table, and for `BEGIN`, `COMMIT`, `ROLLBACK`, and `BATCH`, the name is `{operation} {database}`, for example `SELECT shop`. On a client without a database, the name is `{operation}`, for example `SHOW`.
+The span name is the `db.query.summary`, for example `SELECT orders customers`. When the statement names no table, and for `BEGIN`, `COMMIT`, and `ROLLBACK`, the name is `{operation} {database}`, for example `SELECT shop`. On a client without a database, the name is `{operation}`, for example `SHOW`.
 
 | Attribute | Value |
 | --- | --- |
 | `db.system.name` | `camusdb` |
 | `db.namespace` | The database of the client. A client without a database does not set it. |
-| `db.operation.name` | The first word of the SQL, such as `SELECT` or `INSERT`. Or `BEGIN`, `COMMIT`, `ROLLBACK`, `BATCH`. |
+| `db.operation.name` | The first word of the SQL, such as `SELECT` or `INSERT`. Or `BEGIN`, `COMMIT`, `ROLLBACK`. For a pipeline, `BATCH` or `BATCH INSERT`. |
 | `db.collection.name` | The table, when the statement names one table only. `insert` always sets it. |
 | `db.query.summary` | The operation and the tables, at most 255 characters. Only when the statement names a table. |
 | `server.address`, `server.port` | The endpoint that got the operation. |
@@ -45,6 +45,22 @@ The attributes follow the [OpenTelemetry database conventions](https://opentelem
 
 - The driver span is a child of the active span. The HTTP or gRPC spans are children of the driver span. This needs a context manager, which `NodeSDK` registers.
 - A `queryStream` span ends at the last row, at a read error, or when the stream closes.
+
+### Pipeline spans
+
+One pipeline send is one span, for all its statements:
+
+| Attribute | Value |
+| --- | --- |
+| `db.operation.name` | `BATCH` and the operation, when all statements have the same one, such as `BATCH INSERT`. Else `BATCH`. |
+| `db.query.summary` | The operation name and each table, such as `BATCH INSERT orders order_lines`. It is also the span name. |
+| `db.collection.name` | The table, when all statements together name one table only. |
+| `db.query.text` | The statements with `; ` between them, only when you set `traceQueryText`. |
+| `db.operation.batch.size` | The number of statements. A commit alone does not set it. |
+| `camusdb.pipeline.commit` | `true` when the send has a commit. |
+| `camusdb.pipeline.exchanges` | The number of round trips. It is `1` when all steps travelled together. REST sends each step alone. |
+
+A send that names no table, such as a commit alone, has the name `BATCH {database}`.
 
 ## SQL text
 

@@ -719,18 +719,18 @@ export class GrpcBatcher {
         reject,
       };
 
-      if (signal !== undefined) {
-        if (signal.aborted) {
-          reject(signal.reason as Error);
-          return;
-        }
+      this.pending.set(requestId, op);
 
+      if (signal?.aborted === true) {
+        // A listener on a signal that is already aborted never runs, so the operation is failed here.
+        // It still goes on the inbox, as one cancelled later does, and the pump decides: a rollback or
+        // a close is written, and everything else is left out. See `mustStillBeWritten`.
+        this.fault(op, signal.reason as Error);
+      } else if (signal !== undefined) {
         op.signal = signal;
         op.onAbort = () => this.fault(op, signal.reason as Error);
         signal.addEventListener('abort', op.onAbort, { once: true });
       }
-
-      this.pending.set(requestId, op);
 
       slot.inbox.push({ request: { requestId, kind, request }, op, expectedTransportId });
       this.schedule(slot);
@@ -844,9 +844,13 @@ export class GrpcBatcher {
 
       item.op.transportId = lease.stream.id;
 
-      // The hold this operation keeps on its stream, so a retired stream is not closed under it.
-      lease.inFlight++;
-      item.op.lease = lease;
+      // The hold this operation keeps on its stream, so a retired stream is not closed under it. A
+      // rollback or a close whose caller left is written with no hold: its answer settles nothing,
+      // so nothing would release the hold, and a retired stream would wait for its drain timeout.
+      if (!item.op.settled) {
+        lease.inFlight++;
+        item.op.lease = lease;
+      }
     } catch (error) {
       this.fault(item.op, toError(error));
       return;

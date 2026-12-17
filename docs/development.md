@@ -28,4 +28,6 @@ The live tests run against a real server, over both transports. Set the server w
 | `CAMUS_LIVE_DATABASE` | `camusdb_ts_live` |
 | `CAMUS_LIVE_USER`, `CAMUS_LIVE_PASSWORD` | none, for a server with authentication off |
 
+Some tests need a newer server or a server setting. Each group has its own variable, such as `CAMUS_LIVE_EDITIONS=true`. The comment at the top of `test/live/live.test.ts` lists them all.
+
 Each test makes its own table and drops it after, so a run leaves nothing behind.

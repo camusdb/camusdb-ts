@@ -9,17 +9,20 @@ import type { CamusEndpointPool } from '../endpoint-pool.js';
 import { SharedRegistry } from '../shared-registry.js';
 import type { CamusRoutingAdvice } from './advice.js';
 import { CamusRoutingDisposition, ROUTING_ACCEPT_VERSION } from './advice.js';
+import { CamusNodeIdentities } from './node-identities.js';
 import type { CamusRouteOpKind } from './route-cache.js';
 import { CamusStatementRouteCache, routeKey } from './route-cache.js';
 
 /**
- * Learned statement routing for one deployment: the operator-configured trust map from server node
- * identities to endpoint pool members, plus the bounded cache of learned routes.
+ * Learned statement routing for one deployment: the map from server node identities to endpoint pool
+ * members, plus the bounded cache of learned routes. The map is the operator's `routingNodes`, or,
+ * without one, what the nodes' own replies say. See `CamusNodeIdentities`.
  *
- * The trust map is the routing authority. Advice names an opaque node identity; it becomes a
- * destination only through this map, and only when the mapped address is a member of the endpoint
+ * The endpoint pool is the routing authority. Advice names an opaque node identity; it becomes a
+ * destination only through the map, and only when the mapped address is a member of the endpoint
  * pool. So a response can never steer traffic, or credentials, anywhere the operator did not list,
- * and every routable address already passed the same validation the pool applies.
+ * and every routable address already passed the same validation the pool applies. This holds for a
+ * learned map too: a reply can say which node a pool member reaches, and can never name an address.
  *
  * A router is shared per deployment and routing configuration, for the same reason the endpoint
  * pool is: an application that builds a client per request would otherwise start cold every time
@@ -47,7 +50,11 @@ export class CamusStatementRouter {
     CamusStatementRouter.MAX_BYTES,
   );
 
-  private readonly nodeAddresses: ReadonlyMap<string, string>;
+  /** The operator's map, or `undefined` when the map is learned from replies. */
+  private readonly nodeAddresses: ReadonlyMap<string, string> | undefined;
+
+  /** The map that replies teach. It is not used when the operator gave a map. */
+  private readonly identities: CamusNodeIdentities;
 
   private readonly pool: CamusEndpointPool;
 
@@ -56,8 +63,17 @@ export class CamusStatementRouter {
   /** @internal Test hook: the monotonic clock this router reads. */
   clock: () => number = () => performance.now();
 
-  constructor(nodeAddresses: ReadonlyMap<string, string>, pool: CamusEndpointPool, maxHintAgeMs: number) {
+  /**
+   * `nodeAddresses` is the operator's map, which is used as it is written. With `undefined`, the
+   * router learns which node each member of `pool` reaches from the replies passed to `learn`.
+   */
+  constructor(
+    nodeAddresses: ReadonlyMap<string, string> | undefined,
+    pool: CamusEndpointPool,
+    maxHintAgeMs: number,
+  ) {
     this.nodeAddresses = nodeAddresses;
+    this.identities = new CamusNodeIdentities(pool.members);
     this.pool = pool;
     this.maxHintAgeMs = Math.max(1, maxHintAgeMs);
   }
@@ -79,9 +95,14 @@ export class CamusStatementRouter {
     kind: CamusRouteOpKind,
   ): { endpoint: string | undefined; revision: number } {
     const key = routeKey(database, sql, kind);
-    const { nodeId, revision } = this.routes.tryGet(key, this.clock());
+    const now = this.clock();
+    const { nodeId, revision } = this.routes.tryGet(key, now);
 
     if (nodeId === undefined) return { endpoint: undefined, revision };
+
+    if (this.nodeAddresses === undefined) {
+      return { endpoint: this.identities.endpointOf(nodeId, this.pool, now), revision };
+    }
 
     const address = this.nodeAddresses.get(nodeId);
 
@@ -92,15 +113,27 @@ export class CamusStatementRouter {
     return { endpoint: this.pool.isQuarantined(address) ? undefined : address, revision };
   }
 
-  /** Applies the advice a statement's reply carried. Unusable advice is dropped, never an error. */
+  /**
+   * Applies the advice a statement's reply carried. Unusable advice is dropped, never an error.
+   *
+   * `endpoint` is the pool member the statement was sent to, which is the one that answered. With a
+   * learned map, the reply also says which node it reaches, whatever the disposition is. A route to a
+   * node that no endpoint is known to reach yet is kept: it is used as soon as that node answered
+   * once.
+   */
   learn(
     database: string,
     sql: string,
     kind: CamusRouteOpKind,
+    endpoint: string,
     advice: CamusRoutingAdvice | undefined,
     observedRevision: number,
   ): void {
     if (advice === undefined || advice.version !== ROUTING_ACCEPT_VERSION) return;
+
+    const now = this.clock();
+
+    this.identities.observe(endpoint, advice.answeringNodeId, now);
 
     const key = routeKey(database, sql, kind);
 
@@ -114,12 +147,11 @@ export class CamusStatementRouter {
       !advice.parametersIndependentScope ||
       advice.preferredNodeId === undefined ||
       advice.maxAgeMs <= 0 ||
-      !this.nodeAddresses.has(advice.preferredNodeId)
+      this.nodeAddresses?.has(advice.preferredNodeId) === false
     ) {
       return;
     }
 
-    const now = this.clock();
     const ttl = Math.min(advice.maxAgeMs, this.maxHintAgeMs);
 
     this.routes.learn(

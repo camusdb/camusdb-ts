@@ -360,7 +360,7 @@ export class CamusPipeline {
         const advice = outcome.query?.routing ?? outcome.nonQuery?.routing;
 
         if (advice !== undefined) {
-          router?.learn(database, statement.sql, statement.routeKind, advice, observed[i]!);
+          router?.learn(database, statement.sql, statement.routeKind, endpoint, advice, observed[i]!);
         }
       });
 

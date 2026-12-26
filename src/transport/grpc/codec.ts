@@ -217,7 +217,7 @@ export function buildResultSet(
   schema: GrpcResultSchema | undefined,
   rows: readonly GrpcResultRow[],
 ): CamusResultSet {
-  const { names, types, wireTypes } = readResultSchema(schema);
+  const { names, types, wireTypes, intervalColumns } = readResultSchema(schema);
   const columnCount = types.length;
 
   const cells: ColumnValue[] = new Array<ColumnValue>(rows.length * columnCount).fill(NULL_VALUE);
@@ -232,17 +232,19 @@ export function buildResultSet(
     }
   }
 
-  return new CamusResultSet(names, types, cells, rows.length);
+  return new CamusResultSet(names, types, cells, rows.length, intervalColumns);
 }
 
 /**
  * The column names and types of a schema message. A type this driver does not know reads as `Null`
- * in `types`. `wireTypes` keeps the number that the server sent, for `decodeCell`.
+ * in `types`. `wireTypes` keeps the number that the server sent, for `decodeCell`. `intervalColumns`
+ * has the positions of the columns marked as intervals, and is `undefined` when there are none.
  */
 export function readResultSchema(schema: GrpcResultSchema | undefined): {
   names: string[];
   types: ColumnType[];
   wireTypes: number[];
+  intervalColumns: ReadonlySet<number> | undefined;
 } {
   const columns = schema?.columns ?? [];
   const columnCount = columns.length;
@@ -250,15 +252,18 @@ export function readResultSchema(schema: GrpcResultSchema | undefined): {
   const names: string[] = new Array<string>(columnCount);
   const types: ColumnType[] = new Array<ColumnType>(columnCount);
   const wireTypes: number[] = new Array<number>(columnCount);
+  let intervalColumns: Set<number> | undefined;
 
   for (let i = 0; i < columnCount; i++) {
     const column = columns[i]!;
     names[i] = column.name;
     types[i] = isColumnType(column.type) ? column.type : ColumnType.Null;
     wireTypes[i] = column.type;
+
+    if (column.intervalAsText === true) (intervalColumns ??= new Set()).add(i);
   }
 
-  return { names, types, wireTypes };
+  return { names, types, wireTypes, intervalColumns };
 }
 
 /**
@@ -326,6 +331,10 @@ export function decodeRoutingAdvice(
     dependencyToken: advice.dependencyToken.length > 0 ? advice.dependencyToken : undefined,
     maxAgeMs: advice.maxAgeMs,
     reason: advice.reason.length > 0 ? advice.reason : undefined,
+    answeringNodeId:
+      advice.answeringNodeId !== undefined && advice.answeringNodeId.length > 0
+        ? advice.answeringNodeId
+        : undefined,
   });
 }
 

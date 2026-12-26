@@ -335,7 +335,14 @@ export class CamusClient implements AsyncDisposable {
 
     const result = await this.runtime.transport.executeQuery(request);
 
-    route.router?.learn(request.database, sql, CamusRouteOpKind.Query, result.routing, route.revision);
+    route.router?.learn(
+      request.database,
+      sql,
+      CamusRouteOpKind.Query,
+      route.endpoint,
+      result.routing,
+      route.revision,
+    );
 
     const mapper = new RowMapper(result.resultSet.columnNames, this.decodeOptions(options));
 
@@ -1205,7 +1212,14 @@ export class CamusClient implements AsyncDisposable {
 
     const result = await this.runtime.transport.executeNonQuery(request);
 
-    route.router?.learn(request.database, sql, CamusRouteOpKind.NonQuery, result.routing, route.revision);
+    route.router?.learn(
+      request.database,
+      sql,
+      CamusRouteOpKind.NonQuery,
+      route.endpoint,
+      result.routing,
+      route.revision,
+    );
 
     return result;
   }

@@ -511,14 +511,15 @@ function suite(name: string, options: Partial<CamusClientOptions>): void {
       const id = await insertRobot(table, { name: 'txn', price: 100 });
 
       await client.transaction(async (txn) => {
-        expect(txn.isStarted).toBe(true);
-        expect(txn.txnIdPT).toBeGreaterThan(0n);
-
         await client.execute(
           `UPDATE ${table} SET price = @price WHERE id = @id`,
           { price: 200, id: camus.id(id) },
           { transaction: txn },
         );
+
+        // With several endpoints, BEGIN waits for the first statement.
+        expect(txn.isStarted).toBe(true);
+        expect(txn.txnIdPT).toBeGreaterThan(0n);
       });
 
       const row = await client.queryOne<Robot>(`SELECT price FROM ${table} WHERE id = @id`, {

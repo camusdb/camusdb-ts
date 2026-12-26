@@ -188,6 +188,23 @@ describe('resolveConnectionString', () => {
 
     expect([...config.routingNodes.keys()]).toEqual(['camus-a:7070']);
   });
+
+  it('learns the node map only when the configuration gives none', () => {
+    const base = 'Endpoint=http://a:5095,http://b:5095;Database=test';
+    const endpoint = ['http://a:5095', 'http://b:5095'];
+
+    expect(resolveConnectionString(base).learnRoutingNodes).toBe(true);
+    expect(resolveConnectionString(`${base};RoutingNodes=`).learnRoutingNodes).toBe(true);
+    expect(resolveOptions({ endpoint }).learnRoutingNodes).toBe(true);
+    expect(resolveOptions({ endpoint, routingNodes: {} }).learnRoutingNodes).toBe(true);
+
+    // A map whose entries are all unusable is still the operator's map.
+    const unusable = resolveConnectionString(`${base};RoutingNodes='camus-z:7070=http://z:5095'`);
+
+    expect(unusable.learnRoutingNodes).toBe(false);
+    expect(unusable.routingNodes.size).toBe(0);
+    expect(resolveOptions({ endpoint, routingNodes: { z: 'http://z:5095' } }).learnRoutingNodes).toBe(false);
+  });
 });
 
 describe('credentials over a plaintext endpoint', () => {

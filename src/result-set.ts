@@ -20,8 +20,29 @@ export interface CamusColumn {
   /** The declared wire type. */
   readonly type: ColumnType;
 
-  /** The type's name, for display. */
+  /**
+   * The type's name, for display. It is `Interval` for an interval column. An interval arrives as its
+   * ISO-8601 text, so `type` is then `ColumnType.String`, and this name tells it from other text. A
+   * server older than the interval mark gives `String`.
+   */
   readonly typeName: string;
+}
+
+/** The parts of a result's schema that `describeColumns` reads. */
+interface ColumnSource {
+  readonly columnNames: readonly string[];
+  readonly columnTypes: readonly ColumnType[];
+  readonly intervalColumns?: ReadonlySet<number> | undefined;
+}
+
+/** The public description of each output column, in order. */
+export function describeColumns(source: ColumnSource): CamusColumn[] {
+  return source.columnNames.map((name, index) => {
+    const type = source.columnTypes[index] ?? ColumnType.Null;
+    const interval = type === ColumnType.String && source.intervalColumns?.has(index) === true;
+
+    return { name, type, typeName: interval ? 'Interval' : columnTypeName(type) };
+  });
 }
 
 /**
@@ -43,6 +64,9 @@ export class CamusResultSet {
 
   readonly rowCount: number;
 
+  /** The positions of the columns that the server marked as intervals, or `undefined` for none. */
+  readonly intervalColumns: ReadonlySet<number> | undefined;
+
   private readonly cells: readonly ColumnValue[];
 
   constructor(
@@ -50,11 +74,13 @@ export class CamusResultSet {
     columnTypes: readonly ColumnType[],
     cells: readonly ColumnValue[],
     rowCount: number,
+    intervalColumns?: ReadonlySet<number>,
   ) {
     this.columnNames = columnNames;
     this.columnTypes = columnTypes;
     this.cells = cells;
     this.rowCount = rowCount;
+    this.intervalColumns = intervalColumns;
   }
 
   get columnCount(): number {
@@ -63,11 +89,7 @@ export class CamusResultSet {
 
   /** The output columns, in order. */
   get columns(): CamusColumn[] {
-    return this.columnNames.map((name, index) => ({
-      name,
-      type: this.columnTypes[index] ?? ColumnType.Null,
-      typeName: columnTypeName(this.columnTypes[index] ?? ColumnType.Null),
-    }));
+    return describeColumns(this);
   }
 
   /** One raw cell. */

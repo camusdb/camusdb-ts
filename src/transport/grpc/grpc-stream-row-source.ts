@@ -64,6 +64,8 @@ export class GrpcStreamRowSource implements CamusRowSource {
 
   private types: readonly ColumnType[] = [];
 
+  private intervals: ReadonlySet<number> | undefined;
+
   /** The column types as the server sent them. See `readResultSchema`. */
   private wireTypes: readonly number[] = [];
 
@@ -135,10 +137,11 @@ export class GrpcStreamRowSource implements CamusRowSource {
         );
       }
 
-      const { names, types, wireTypes } = readResultSchema(first.schema);
+      const { names, types, wireTypes, intervalColumns } = readResultSchema(first.schema);
 
       source.names = names;
       source.types = types;
+      source.intervals = intervalColumns;
       source.wireTypes = wireTypes;
 
       return source;
@@ -154,6 +157,10 @@ export class GrpcStreamRowSource implements CamusRowSource {
 
   get columnTypes(): readonly ColumnType[] {
     return this.types;
+  }
+
+  get intervalColumns(): ReadonlySet<number> | undefined {
+    return this.intervals;
   }
 
   async next(): Promise<readonly ColumnValue[] | undefined> {

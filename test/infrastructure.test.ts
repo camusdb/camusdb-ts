@@ -263,7 +263,7 @@ describe('CamusStatementRouter', () => {
 
     expect(subject.selectEndpoint('test', 'SELECT 1', CamusRouteOpKind.Query).endpoint).toBeUndefined();
 
-    subject.learn('test', 'SELECT 1', CamusRouteOpKind.Query, prefer, 0);
+    subject.learn('test', 'SELECT 1', CamusRouteOpKind.Query, 'http://a', prefer, 0);
 
     expect(subject.selectEndpoint('test', 'SELECT 1', CamusRouteOpKind.Query).endpoint).toBe('http://a');
     expect(subject.learnedRouteCount).toBe(1);
@@ -272,7 +272,7 @@ describe('CamusStatementRouter', () => {
   it('keeps a route per statement kind', () => {
     const subject = router();
 
-    subject.learn('test', 'SELECT 1', CamusRouteOpKind.Query, prefer, 0);
+    subject.learn('test', 'SELECT 1', CamusRouteOpKind.Query, 'http://a', prefer, 0);
 
     expect(subject.selectEndpoint('test', 'SELECT 1', CamusRouteOpKind.NonQuery).endpoint).toBeUndefined();
   });
@@ -280,7 +280,7 @@ describe('CamusStatementRouter', () => {
   it('forgets a destination on a clear disposition', () => {
     const subject = router();
 
-    subject.learn('test', 'SELECT 1', CamusRouteOpKind.Query, prefer, 0);
+    subject.learn('test', 'SELECT 1', CamusRouteOpKind.Query, 'http://a', prefer, 0);
 
     const observed = subject.selectEndpoint('test', 'SELECT 1', CamusRouteOpKind.Query).revision;
 
@@ -288,6 +288,7 @@ describe('CamusStatementRouter', () => {
       'test',
       'SELECT 1',
       CamusRouteOpKind.Query,
+      'http://a',
       makeRoutingAdvice({
         version: 1,
         disposition: 'clear',
@@ -315,10 +316,10 @@ describe('CamusStatementRouter', () => {
     ];
 
     for (const advice of cases) {
-      subject.learn('test', 'SELECT 1', CamusRouteOpKind.Query, advice, 0);
+      subject.learn('test', 'SELECT 1', CamusRouteOpKind.Query, 'http://a', advice, 0);
     }
 
-    subject.learn('test', 'SELECT 1', CamusRouteOpKind.Query, undefined, 0);
+    subject.learn('test', 'SELECT 1', CamusRouteOpKind.Query, 'http://a', undefined, 0);
 
     expect(subject.learnedRouteCount).toBe(0);
   });
@@ -330,7 +331,7 @@ describe('CamusStatementRouter', () => {
     const subject = new CamusStatementRouter(new Map([['camus-a:7070', 'http://a']]), pool, 5000);
     subject.clock = () => 0;
 
-    subject.learn('test', 'SELECT 1', CamusRouteOpKind.Query, prefer, 0);
+    subject.learn('test', 'SELECT 1', CamusRouteOpKind.Query, 'http://a', prefer, 0);
     pool.markUnreachable('http://a');
 
     expect(subject.selectEndpoint('test', 'SELECT 1', CamusRouteOpKind.Query).endpoint).toBeUndefined();
@@ -344,7 +345,7 @@ describe('CamusStatementRouter', () => {
     let now = 0;
     subject.clock = () => now;
 
-    subject.learn('test', 'SELECT 1', CamusRouteOpKind.Query, prefer, 0);
+    subject.learn('test', 'SELECT 1', CamusRouteOpKind.Query, 'http://a', prefer, 0);
 
     now = 99;
     expect(subject.selectEndpoint('test', 'SELECT 1', CamusRouteOpKind.Query).endpoint).toBe('http://a');

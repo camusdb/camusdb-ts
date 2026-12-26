@@ -156,25 +156,34 @@ export class ClientRuntime {
   /**
    * The router for this configuration, or `undefined` when routing is off.
    *
-   * `learned` needs at least one mapped endpoint. `auto` — the default — needs at least two
-   * distinct ones, because one destination is not a routing decision. So a configuration with no
-   * trust map behaves exactly as `off`, and its requests are identical to a pre-routing driver's.
+   * With a `routingNodes` map, `learned` needs at least one mapped endpoint, and `auto` — the
+   * default — needs at least two distinct ones, because one destination is not a routing decision.
+   * Without a map, the router learns one from replies, and both modes need at least two distinct
+   * endpoints. So a configuration with one endpoint and no map behaves exactly as `off`, and its
+   * requests are identical to a pre-routing driver's.
    */
   private buildRouter(deployment: string): CamusStatementRouter | undefined {
     const mode = this.config.routingMode;
 
     if (mode === CamusRoutingMode.Off) return undefined;
 
+    const maxHintAge = this.config.routingMaxHintAgeMs;
+
+    if (this.config.learnRoutingNodes) {
+      if (distinctCount(this.pool.members) < 2) return undefined;
+
+      return CamusStatementRouter.forKey(
+        [deployment, 'identities-from-replies', String(maxHintAge)].join('|'),
+        () => new CamusStatementRouter(undefined, this.pool, maxHintAge),
+      );
+    }
+
     const nodes = this.config.routingNodes;
 
     const enabled =
-      mode === CamusRoutingMode.Learned
-        ? nodes.size > 0
-        : new Set([...nodes.values()].map((address) => address.toLowerCase())).size >= 2;
+      mode === CamusRoutingMode.Learned ? nodes.size > 0 : distinctCount([...nodes.values()]) >= 2;
 
     if (!enabled) return undefined;
-
-    const maxHintAge = this.config.routingMaxHintAgeMs;
 
     const routerKey = [
       deployment,
@@ -191,6 +200,11 @@ export class ClientRuntime {
       () => new CamusStatementRouter(nodes, this.pool, maxHintAge),
     );
   }
+}
+
+/** How many different endpoints a list names. Endpoints compare without regard to case. */
+function distinctCount(endpoints: readonly string[]): number {
+  return new Set(endpoints.map((endpoint) => endpoint.toLowerCase())).size;
 }
 
 /**

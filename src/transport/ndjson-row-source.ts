@@ -13,6 +13,7 @@ import { CamusErrorCode } from '../error-codes.js';
 import { parseLossless, parseWithRawCells } from '../json.js';
 import type { CamusRowSource } from '../row-source.js';
 import { sanitizeErrorText } from './error-text.js';
+import type { WireSchema } from './rest-decode.js';
 import { decodeCell, jsonbColumns, readSchema } from './rest-decode.js';
 
 /** The content type the streaming query endpoint serves and expects in `Accept`. */
@@ -35,6 +36,8 @@ export class NdjsonRowSource implements CamusRowSource {
 
   readonly columnTypes: readonly ColumnType[];
 
+  readonly intervalColumns: ReadonlySet<number> | undefined;
+
   readonly recordsAffected = -1;
 
   /** The element type of each `Array` column, or `Null` when the header did not report one. */
@@ -52,17 +55,13 @@ export class NdjsonRowSource implements CamusRowSource {
 
   private closed = false;
 
-  private constructor(
-    lines: LineReader,
-    names: readonly string[],
-    types: readonly ColumnType[],
-    elementTypes: readonly ColumnType[],
-  ) {
+  private constructor(lines: LineReader, schema: WireSchema) {
     this.lines = lines;
-    this.columnNames = names;
-    this.columnTypes = types;
-    this.elementTypes = elementTypes;
-    this.jsonbColumns = jsonbColumns(types, elementTypes);
+    this.columnNames = schema.names;
+    this.columnTypes = schema.types;
+    this.elementTypes = schema.elementTypes;
+    this.intervalColumns = schema.intervalColumns;
+    this.jsonbColumns = jsonbColumns(schema.types, schema.elementTypes);
   }
 
   /** Reads the header line and reports a source positioned before the first row. */
@@ -119,9 +118,7 @@ export class NdjsonRowSource implements CamusRowSource {
       throw error;
     }
 
-    const { names, types, elementTypes } = readSchema((parsed as { columns?: unknown }).columns);
-
-    return new NdjsonRowSource(lines, names, types, elementTypes);
+    return new NdjsonRowSource(lines, readSchema((parsed as { columns?: unknown }).columns));
   }
 
   async next(): Promise<readonly ColumnValue[] | undefined> {

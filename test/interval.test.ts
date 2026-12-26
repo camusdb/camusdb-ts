@@ -3,18 +3,24 @@
  *
  * Offline coverage for the interval support: the ISO-8601 text in CamusInterval, the millisecond
  * conversions, and parameter binding. The server sends an interval as its ISO-8601 text in a string
- * column, and reads a parameter as text with CAST(@p AS interval). No server is required.
+ * column, marks that column, and reads a parameter as text with CAST(@p AS interval). No server is
+ * required.
  */
 
-import { describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 
+import { CamusClient } from '../src/client.js';
 import { ColumnType } from '../src/column-type.js';
 import { CamusErrorCode } from '../src/error-codes.js';
 import { CamusError } from '../src/errors.js';
 import { CamusInterval } from '../src/interval.js';
+import { BufferedRowSource } from '../src/row-source.js';
+import { buildResultSet, readResultSchema } from '../src/transport/grpc/codec.js';
+import { loadGrpc } from '../src/transport/grpc/proto.js';
 import { decodeValue } from '../src/values/decode.js';
 import { encodeParameter } from '../src/values/encode.js';
 import { camus } from '../src/values/typed.js';
+import { FakeCamusServer, respondNdjson } from './support/fake-server.js';
 
 const MICROS_PER_HOUR = 3_600_000_000n;
 
@@ -187,5 +193,86 @@ describe('interval parameters', () => {
 
     expect(cell).toBe('P1DT2H3M4.123457S');
     expect(CamusInterval.parse(cell as string).toMilliseconds()).toBe(93_784_123.457);
+  });
+});
+
+describe('the interval mark of a result column', () => {
+  let server: FakeCamusServer;
+
+  beforeAll(async () => {
+    server = await FakeCamusServer.start();
+  });
+
+  afterAll(async () => {
+    await server.stop();
+  });
+
+  const columns = [
+    { name: 'length', type: ColumnType.String, intervalAsText: true },
+    { name: 'name', type: ColumnType.String },
+    // A mark on a column that is not a string changes nothing.
+    { name: 'n', type: ColumnType.Integer64, intervalAsText: true },
+  ];
+
+  const described = [
+    { name: 'length', type: ColumnType.String, typeName: 'Interval' },
+    { name: 'name', type: ColumnType.String, typeName: 'String' },
+    { name: 'n', type: ColumnType.Integer64, typeName: 'Integer64' },
+  ];
+
+  function client(): CamusClient {
+    return new CamusClient({ endpoint: server.endpoint, database: 'interval-mark', timeoutSeconds: 5 });
+  }
+
+  it('names the column over REST, and keeps the value as text', async () => {
+    server.json('execute-sql-query', { status: 'ok', columns, rows: [['P1DT2H', 'P1DT2H', 1]] });
+
+    const result = await client().query('SELECT finished - started AS length, name, n FROM jobs');
+
+    expect(result.columns).toEqual(described);
+    expect(result.rows).toEqual([{ length: 'P1DT2H', name: 'P1DT2H', n: 1 }]);
+  });
+
+  it('names the column of a REST result with no rows', async () => {
+    server.json('execute-sql-query', { status: 'ok', columns, rows: [] });
+
+    expect((await client().query('SELECT 1')).columns).toEqual(described);
+  });
+
+  it('names the column of a REST stream', async () => {
+    server.on('execute-sql-query-stream', (_request, response) => {
+      respondNdjson(response, [{ columns }, ['P1DT2H', 'x', 1], { status: 'ok' }]);
+    });
+
+    const stream = await client().queryStream('SELECT 1');
+
+    expect(stream.columns).toEqual(described);
+    await stream.close();
+  });
+
+  it('names the column over gRPC, buffered or not', () => {
+    const result = buildResultSet({ columns }, []);
+
+    expect(result.columns).toEqual(described);
+    expect(new BufferedRowSource(result).intervalColumns).toEqual(new Set([0, 2]));
+    expect(readResultSchema({ columns }).intervalColumns).toEqual(new Set([0, 2]));
+  });
+
+  it('gives String from a server without the mark', () => {
+    const plain = [{ name: 'length', type: ColumnType.String }];
+
+    expect(buildResultSet({ columns: plain }, []).columns[0]!.typeName).toBe('String');
+    // proto-loader fills an absent bool with false.
+    expect(readResultSchema({ columns: [{ ...plain[0]!, intervalAsText: false }] }).intervalColumns).toBe(
+      undefined,
+    );
+  });
+
+  it('declares the mark in the proto', async () => {
+    const { definition } = await loadGrpc();
+    const key = Object.keys(definition).find((name) => name.endsWith('ColumnSchema'));
+    const type = (definition[key!] as { type: { field: { name: string }[] } }).type;
+
+    expect(type.field.map((field) => field.name)).toContain('intervalAsText');
   });
 });

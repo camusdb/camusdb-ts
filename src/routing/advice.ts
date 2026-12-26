@@ -28,7 +28,8 @@ export const ROUTING_ACCEPT_VERSION = 1;
  * literals, row values, encoded keys, credentials, or a cluster map.
  *
  * `preferredNodeId` is an opaque node identity, not an address to dial. It becomes a destination
- * only through the client's configured `routingNodes` trust map.
+ * only when it maps to a configured endpoint, through `routingNodes` or through the identities that
+ * the nodes report in `answeringNodeId`.
  */
 export interface CamusRoutingAdvice {
   /** The metadata contract version. Advice of any other version is ignored. */
@@ -57,6 +58,12 @@ export interface CamusRoutingAdvice {
 
   /** Why the server chose this disposition. Diagnostic only. */
   readonly reason?: string | undefined;
+
+  /**
+   * The opaque identity of the node that answered, in the same form as `preferredNodeId`. It is
+   * `undefined` from a server that does not report it.
+   */
+  readonly answeringNodeId?: string | undefined;
 }
 
 /** Builds the public object from decoded parts, whichever transport decoded them. */
@@ -68,6 +75,7 @@ export function makeRoutingAdvice(parts: {
   dependencyToken: string | undefined;
   maxAgeMs: number;
   reason: string | undefined;
+  answeringNodeId?: string | undefined;
 }): CamusRoutingAdvice {
   return {
     version: parts.version,
@@ -77,6 +85,7 @@ export function makeRoutingAdvice(parts: {
     dependencyToken: parts.dependencyToken,
     maxAgeMs: parts.maxAgeMs,
     reason: parts.reason,
+    answeringNodeId: parts.answeringNodeId,
   };
 }
 
@@ -108,6 +117,7 @@ export function routingAdviceFromJson(body: unknown): CamusRoutingAdvice | undef
     dependencyToken: readString(record.dependencyToken),
     maxAgeMs: typeof record.maxAgeMs === 'number' ? record.maxAgeMs : 0,
     reason: readString(record.reason),
+    answeringNodeId: readString(record.answeringNodeId),
   });
 }
 

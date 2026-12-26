@@ -30,6 +30,9 @@ export interface CamusRowSource extends AsyncDisposable {
   /** Declared column types, aligned with `columnNames`. */
   readonly columnTypes: readonly ColumnType[];
 
+  /** The positions of the columns that the server marked as intervals, or `undefined` for none. */
+  readonly intervalColumns: ReadonlySet<number> | undefined;
+
   /** The affected-row count for a write statement, or -1 for a query. */
   readonly recordsAffected: number;
 
@@ -59,6 +62,10 @@ export class BufferedRowSource implements CamusRowSource {
 
   get columnTypes(): readonly ColumnType[] {
     return this.resultSet.columnTypes;
+  }
+
+  get intervalColumns(): ReadonlySet<number> | undefined {
+    return this.resultSet.intervalColumns;
   }
 
   next(): Promise<readonly ColumnValue[] | undefined> {

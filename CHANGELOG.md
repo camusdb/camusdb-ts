@@ -5,6 +5,30 @@ Every notable change to this package is written here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the version
 numbers follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.19.0] — 2026-12-26
+
+### Added
+
+- Learned routing needs only the endpoint list. The server says which node answered
+  (`CamusRoutingAdvice.answeringNodeId`), and the driver pairs that node with the endpoint that it
+  called. Before, routing did nothing without a `routingNodes` map. Only the listed endpoints are
+  destinations: a reply cannot add an address. An endpoint that answers as different nodes, such as a
+  load balancer, is not a destination for 60 seconds after each change. A `routingNodes` map is used as
+  it is written, and nothing is learned then. See [Learned routing](docs/learned-routing.md). The .NET
+  driver has the same change (ad1b302).
+- The `typeName` of an interval column in `columns` is `Interval`, over REST and gRPC, for `query`,
+  `queryStream`, and a pipeline. Its `type` stays `ColumnType.String`, and the value stays text. A
+  server without the interval mark still gives `String`. The .NET driver has the same change
+  (c5f7998).
+
+### Changed
+
+- With two or more different endpoints and no `routingNodes`, the default `routingMode` (`auto`) now
+  routes. So `beginTransaction` sends nothing, and the first statement of the transaction sends `BEGIN`.
+  Until then, `isStarted` is `false`, and `txnIdPT`, `txnIdCounter` and `transactionId` are zero. A
+  failure to begin comes from the first statement. `routingMode: 'off'` gives the old behavior. A client
+  with one endpoint does not change.
+
 ## [0.18.2] — 2026-12-26
 
 ### Changed

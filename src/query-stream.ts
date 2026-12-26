@@ -6,11 +6,10 @@
  */
 
 import type { CamusColumn } from './result-set.js';
-import { RowMapper } from './result-set.js';
+import { describeColumns, RowMapper } from './result-set.js';
 import type { CamusRowSource } from './row-source.js';
 import type { CamusOperation } from './telemetry.js';
 import type { DecodeOptions } from './values/decode.js';
-import { columnTypeName } from './column-type.js';
 
 /**
  * Rows delivered one at a time, as an async iterable.
@@ -55,11 +54,7 @@ export class CamusQueryStream<T = Record<string, unknown>> implements AsyncItera
 
   /** The output columns, known before the first row. */
   get columns(): CamusColumn[] {
-    return this.source.columnNames.map((name, index) => ({
-      name,
-      type: this.source.columnTypes[index]!,
-      typeName: columnTypeName(this.source.columnTypes[index]!),
-    }));
+    return describeColumns(this.source);
   }
 
   /**

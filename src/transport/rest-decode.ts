@@ -20,10 +20,10 @@ import { formatJsonb, formatJsonbValue } from '../values/jsonb.js';
  * row, is what lets a result with no rows still report its column count, names, and types.
  */
 export function resultSetFromWire(columns: unknown, rows: unknown): CamusResultSet {
-  const { names, types, elementTypes } = readSchema(columns);
+  const { names, types, elementTypes, intervalColumns } = readSchema(columns);
 
   if (!Array.isArray(rows) || names.length === 0) {
-    return new CamusResultSet(names, types, [], 0);
+    return new CamusResultSet(names, types, [], 0, intervalColumns);
   }
 
   const columnCount = names.length;
@@ -44,7 +44,7 @@ export function resultSetFromWire(columns: unknown, rows: unknown): CamusResultS
     // Any position the row omitted keeps the null the array was filled with.
   }
 
-  return new CamusResultSet(names, types, cells, rowCount);
+  return new CamusResultSet(names, types, cells, rowCount, intervalColumns);
 }
 
 /**
@@ -104,15 +104,22 @@ export interface WireSchema {
    * column the server marked `jsonbAsText` holds {@link JSONB_TEXT_FORM}.
    */
   elementTypes: ColumnType[];
+
+  /**
+   * The positions of the columns that the server marked `intervalAsText`, or `undefined` for none. An
+   * interval has no column type: its cells are ISO-8601 text in a `String` column.
+   */
+  intervalColumns: ReadonlySet<number> | undefined;
 }
 
-/** The output column names, declared types, and array element types of a `columns` element. */
+/** The output column names, declared types, element types, and interval marks of a `columns` element. */
 export function readSchema(columns: unknown): WireSchema {
-  if (!Array.isArray(columns)) return { names: [], types: [], elementTypes: [] };
+  if (!Array.isArray(columns)) return { names: [], types: [], elementTypes: [], intervalColumns: undefined };
 
   const names: string[] = new Array<string>(columns.length);
   const types: ColumnType[] = new Array<ColumnType>(columns.length);
   const elementTypes: ColumnType[] = new Array<ColumnType>(columns.length);
+  let intervalColumns: Set<number> | undefined;
 
   for (let i = 0; i < columns.length; i++) {
     const column = columns[i] as {
@@ -120,6 +127,7 @@ export function readSchema(columns: unknown): WireSchema {
       type?: unknown;
       elementType?: unknown;
       jsonbAsText?: unknown;
+      intervalAsText?: unknown;
     } | null;
 
     names[i] = typeof column?.name === 'string' ? column.name : '';
@@ -136,9 +144,11 @@ export function readSchema(columns: unknown): WireSchema {
         : types[i] === ColumnType.Jsonb && column?.jsonbAsText === true
           ? JSONB_TEXT_FORM
           : ColumnType.Null;
+
+    if (column?.intervalAsText === true) (intervalColumns ??= new Set()).add(i);
   }
 
-  return { names, types, elementTypes };
+  return { names, types, elementTypes, intervalColumns };
 }
 
 /**

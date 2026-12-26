@@ -109,6 +109,9 @@ export interface GrpcArrayValue {
 export interface GrpcColumnSchema {
   name: string;
   type: number;
+
+  /** True on a string column whose values are intervals. A server older than the field sends none. */
+  intervalAsText?: boolean;
 }
 
 export interface GrpcResultSchema {
@@ -141,6 +144,9 @@ export interface GrpcRoutingAdviceMessage {
   maxAgeMs: number;
   provenance: string;
   reason: string;
+
+  /** The node that answered. Empty, or missing, from a server older than the field. */
+  answeringNodeId?: string;
 }
 
 export interface GrpcTxnHandle {

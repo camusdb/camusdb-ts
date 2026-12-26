@@ -161,9 +161,32 @@ describe('the value codec', () => {
         provenance: 'placementHint',
         reason: 'singleTableHash',
       }),
-    ).toMatchObject({ disposition: 'prefer', parametersIndependentScope: true });
+    ).toMatchObject({
+      disposition: 'prefer',
+      parametersIndependentScope: true,
+      answeringNodeId: undefined,
+    });
 
     expect(decodeRoutingAdvice(null)).toBeUndefined();
+  });
+
+  it('decodes the node that answered, and reads an empty identity as none', () => {
+    const advice = {
+      version: 1,
+      disposition: 2,
+      preferredNodeId: '',
+      reuseScope: 0,
+      dependencyToken: '',
+      maxAgeMs: 0,
+      provenance: '',
+      reason: 'ineligible',
+    };
+
+    expect(decodeRoutingAdvice({ ...advice, answeringNodeId: 'camus-a:7070' })).toMatchObject({
+      disposition: 'clear',
+      answeringNodeId: 'camus-a:7070',
+    });
+    expect(decodeRoutingAdvice({ ...advice, answeringNodeId: '' })?.answeringNodeId).toBeUndefined();
   });
 });
 

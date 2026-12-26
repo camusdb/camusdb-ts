@@ -49,10 +49,10 @@ export const CamusRoutingMode = {
   Learned: 'learned',
 
   /**
-   * Behave as `learned` when `routingNodes` maps at least two distinct configured endpoints, and
-   * as `off` otherwise. One destination is not a routing decision, and a single load-balancer URL
-   * is not a set of routable database nodes. This is the default: the trust map is the opt-in, not
-   * a second switch.
+   * Behave as `learned` when there are at least two distinct endpoints to choose from, and as `off`
+   * otherwise. One destination is not a routing decision, and a single load-balancer URL is not a
+   * set of routable database nodes. The endpoints counted are the ones `routingNodes` maps, or all
+   * of `endpoint` when there is no such map. This is the default.
    */
   Auto: 'auto',
 } as const;
@@ -235,9 +235,13 @@ export interface CamusClientOptions {
   readonly routingMode?: CamusRoutingMode;
 
   /**
-   * The trust map from server node identities to endpoint pool members, as
+   * The map from server node identities to endpoint pool members, as
    * `{ 'camus-a:7070': 'http://a:5095' }` or as the connection-string form
    * `'camus-a:7070=http://a:5095,camus-b:7070=http://b:5095'`.
+   *
+   * It is optional. Without it, the driver learns the same map from the nodes' replies. With it, the
+   * map is used as it is written and nothing is learned, so a node that it leaves out is never a
+   * destination.
    */
   readonly routingNodes?: Readonly<Record<string, string>> | string;
 
@@ -286,6 +290,9 @@ export interface ResolvedConfig {
   readonly allowInsecureCredentials: boolean;
   readonly routingMode: CamusRoutingMode;
   readonly routingNodes: ReadonlyMap<string, string>;
+
+  /** True when the configuration gives no `routingNodes`, so the map is learned from replies. */
+  readonly learnRoutingNodes: boolean;
   readonly routingMaxHintAgeMs: number;
   readonly defaultTransactionOptions: CamusTransactionOptions;
   readonly decode: { readonly int64: Int64Mode; readonly jsonb: JsonbMode };
@@ -345,6 +352,7 @@ export function resolveOptions(options: CamusClientOptions): ResolvedConfig {
     allowInsecureCredentials: options.allowInsecureCredentials === true,
     routingMode: options.routingMode ?? CamusRoutingMode.Auto,
     routingNodes: resolveRoutingNodes(options.routingNodes, endpointList),
+    learnRoutingNodes: !givesRoutingNodes(options.routingNodes),
     routingMaxHintAgeMs: atLeastOr(options.routingMaxHintAgeMs, 1, 5000),
     defaultTransactionOptions: options.defaultTransactionOptions ?? {},
     decode: { int64: options.int64 ?? 'auto', jsonb: options.jsonb ?? 'parse' },
@@ -415,6 +423,7 @@ export function resolveConnectionString(connectionString: string): ResolvedConfi
     allowInsecureCredentials: settings.get(ALLOW_INSECURE_CREDENTIALS_KEY)?.toLowerCase() === 'true',
     routingMode: parseEnum(settings.get('RoutingMode'), CamusRoutingMode, CamusRoutingMode.Auto),
     routingNodes: resolveRoutingNodes(settings.get('RoutingNodes'), endpointList),
+    learnRoutingNodes: !givesRoutingNodes(settings.get('RoutingNodes')),
     routingMaxHintAgeMs: parseIntAtLeast(settings.get('RoutingMaxHintAge'), 1, 5000),
     defaultTransactionOptions: {
       isolationLevel: parseEnum(settings.get('IsolationLevel'), CamusIsolationLevel, undefined),
@@ -616,7 +625,17 @@ function credentialsFromSettings(settings: ConnectionStringSettings): CamusCrede
 }
 
 /**
- * The trust map, filtered to addresses the endpoint pool actually lists.
+ * Whether a configuration gives a node map at all. A map whose entries are all unusable still counts:
+ * the operator wrote it, so the driver does not learn one in its place.
+ */
+function givesRoutingNodes(nodes: Readonly<Record<string, string>> | string | undefined): boolean {
+  if (nodes === undefined) return false;
+
+  return typeof nodes === 'string' ? nodes.trim().length > 0 : Object.keys(nodes).length > 0;
+}
+
+/**
+ * The node map, filtered to addresses the endpoint pool actually lists.
  *
  * Advice becomes a destination only through this map, and only when the mapped address is a member
  * of the endpoint pool. An entry naming any other address is dropped, so a response can never

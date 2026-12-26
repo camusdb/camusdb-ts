@@ -39,7 +39,7 @@ A client opens no socket of its own, so it is cheap to make. See [What a client 
 | `backupTimeoutSeconds` | `BackupTimeout` | `300` | The backup request timeout in seconds. |
 | `allowInsecureCredentials` | `AllowInsecureCredentials` | `false` | Allow credentials to a remote `http://` endpoint. See [Security](security.md). |
 | `routingMode` | `RoutingMode` | `auto` | `auto`, `learned`, or `off`. See [Learned routing](learned-routing.md). |
-| `routingNodes` | `RoutingNodes` | | The map from node identities to endpoints. |
+| `routingNodes` | `RoutingNodes` | learned from replies | The map from node identities to endpoints. |
 | `routingMaxHintAgeMs` | `RoutingMaxHintAge` | `5000` | The longest time to use a learned route. |
 | `defaultTransactionOptions` | `IsolationLevel`, `TransactionMode`, `Locking` | server default | Defaults for each transaction and autocommit statement. See [Transactions](transactions.md#concurrency-options). |
 | `int64` | `Int64` | `auto` | `auto`, `number`, or `bigint`. See [Data types](data-types.md#64-bit-integers). |
@@ -73,7 +73,7 @@ redactConnectionString('Endpoint=https://db:5095;Database=test;User=app;Password
 
 ## Endpoint pool
 
-With several endpoints, each request goes to the next endpoint in the list:
+With several endpoints, the driver sends a statement to the node that leads its data, after it learned which node that is. See [Learned routing](learned-routing.md). All other requests go to the next endpoint in the list:
 
 ```ts
 const client = new CamusClient({

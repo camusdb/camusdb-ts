@@ -28,6 +28,7 @@ try {
 | `CADB0000` | A general error. The driver uses it when the server gave no code. |
 | `CADB0001` | The driver did not send the request, because the node did not answer. See [Endpoint pool](connection.md#endpoint-pool). |
 | `CADB0502`, `CADB0504`, `CADB0505` | Retryable conflicts. See [Retries](transactions.md#retries). |
+| `CADB0520` | The server did not know the prepared statement, and the statement did not run. It is retryable. See [Retries](transactions.md#retries). |
 | `CADB0501` | A commit or rollback of the same transaction still runs on the server. After a lost answer, the driver waits for it. See [Unknown commit result](transactions.md#unknown-commit-result). |
 | `CADB0509` | The result of a commit or rollback is not known yet, or its answer did not arrive. See [Unknown commit result](transactions.md#unknown-commit-result). |
 

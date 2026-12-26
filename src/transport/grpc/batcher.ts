@@ -78,6 +78,60 @@ export interface PreparedSlotEntry {
   readonly transportId: number;
   readonly statementId: number;
   readonly parameterNames: string[];
+
+  /** The executions that name this handle and are not answered yet. It holds back the close. */
+  readonly use: PreparedUse;
+}
+
+/**
+ * The executions that hold one registration, and whether its close was asked for.
+ *
+ * **Why a close must wait.** The server runs a close at once, because it carries no transaction
+ * handle and so nothing chains it. A statement of a transaction runs only after the statements
+ * before it, and the server resolves its statement id only then. So a close that is written after a
+ * pipeline can remove an id that a statement of that pipeline did not resolve yet, and that
+ * statement fails with `CADB0520`. The driver evicts registrations on its own (`maxAutoPrepare`), so
+ * a correct caller can meet this. The close is therefore sent only when no execution holds the
+ * registration.
+ *
+ * A hold is taken before the operation is built. It is released when the server answered the
+ * operation, or when the operation failed without an answer. After the close is asked for, no new
+ * hold is given: the registration is already out of its slot, so a late caller registers the
+ * statement again.
+ */
+export class PreparedUse {
+  private holders = 0;
+
+  private closeAsked = false;
+
+  /** Takes a hold. False when the close was asked for: the caller must not name this handle. */
+  tryAcquire(): boolean {
+    if (this.closeAsked) return false;
+
+    this.holders++;
+    return true;
+  }
+
+  /**
+   * Releases a hold. True when it was the last hold of a registration whose close was asked for: the
+   * caller then sends the close.
+   */
+  release(): boolean {
+    this.holders--;
+    return this.closeAsked && this.holders === 0;
+  }
+
+  /**
+   * Asks for the close. True when nothing holds the registration: the caller sends the close now.
+   * False when an execution holds it, and then the last `release` sends the close. False also when
+   * the close was already asked for.
+   */
+  requestClose(): boolean {
+    if (this.closeAsked) return false;
+
+    this.closeAsked = true;
+    return this.holders === 0;
+  }
 }
 
 /**
@@ -620,7 +674,42 @@ export class GrpcBatcher {
       undefined,
     );
 
-    return { transportId, statementId: result.statementId, parameterNames: [...result.parameterNames] };
+    return {
+      transportId,
+      statementId: result.statementId,
+      parameterNames: [...result.parameterNames],
+      use: new PreparedUse(),
+    };
+  }
+
+  /**
+   * The registration for a statement on one stream, with a hold taken on it, creating it when there
+   * is none. The caller names the handle in one execution, and calls `releasePrepared` when that
+   * execution is answered, or failed. Until then a close of the registration waits. See
+   * `PreparedUse`.
+   */
+  async holdPrepared(
+    slotIndex: number,
+    database: string,
+    sql: string,
+    signal: AbortSignal | undefined,
+  ): Promise<PreparedSlotEntry> {
+    for (;;) {
+      const entry = await this.ensurePrepared(slotIndex, database, sql, signal);
+
+      if (entry.use.tryAcquire()) return entry;
+
+      // Its close was asked for between the lookup and here. The next turn registers it again.
+      this.invalidatePrepared(slotIndex, database, sql, entry);
+    }
+  }
+
+  /**
+   * Releases a hold from `holdPrepared`. When it was the last hold of a registration whose close was
+   * asked for, this sends that close, off the caller's path.
+   */
+  releasePrepared(slotIndex: number, entry: PreparedSlotEntry): void {
+    if (entry.use.release()) void this.sendClose(slotIndex, entry, undefined);
   }
 
   /** Drops a registration the server no longer honours, but only if it is still the current one. */
@@ -661,8 +750,21 @@ export class GrpcBatcher {
     return taken;
   }
 
-  /** Releases one registration on the stream that minted it. Best-effort. */
+  /**
+   * Releases one registration on the stream that minted it. Best-effort.
+   *
+   * When an execution still holds the registration, the close is not sent now. The last
+   * `releasePrepared` sends it. See `PreparedUse`.
+   */
   async closePrepared(
+    slotIndex: number,
+    entry: PreparedSlotEntry,
+    signal: AbortSignal | undefined,
+  ): Promise<void> {
+    if (entry.use.requestClose()) await this.sendClose(slotIndex, entry, signal);
+  }
+
+  private async sendClose(
     slotIndex: number,
     entry: PreparedSlotEntry,
     signal: AbortSignal | undefined,

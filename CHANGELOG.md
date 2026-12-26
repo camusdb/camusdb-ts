@@ -5,6 +5,24 @@ Every notable change to this package is written here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the version
 numbers follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.18.2] — 2026-12-26
+
+### Changed
+
+- `isRetryable` is `true` for `CADB0520` (unknown prepared statement), so `client.transaction` and
+  `withRetry` run the work again. The statement did not run, and a conditional commit after it does not
+  commit.
+
+### Fixed
+
+- Over gRPC, a prepared statement of a transaction no longer fails with `CADB0520` when another request
+  evicts it. At `maxAutoPrepare` statements, the driver drops the oldest one and tells the server to
+  release it. The server did that at once, but a statement of a transaction waits for the statements
+  before it, so it could find its handle gone. The driver now waits until the server answered each
+  execution that uses the handle. The .NET driver has the same fix in 0.21.6 (5d574fb).
+- Over gRPC, after a statement of a pipeline fails with `CADB0520`, the next run registers it again.
+  Before, each retry used the same unknown handle and failed again.
+
 ## [0.18.1] — 2026-12-17
 
 ### Fixed

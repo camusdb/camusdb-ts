@@ -18,8 +18,21 @@ import { CamusRetryKind, recordRetry } from './telemetry.js';
  * loops inside the driver agree on what is retryable.
  */
 
-/** The server codes that name a lost conflict or a transient internal condition. */
-const RETRYABLE_CODES = new Set(['CADB0502', 'CADB0504', 'CADB0505']);
+/**
+ * The server codes that name a lost conflict or a transient internal condition.
+ *
+ * `CADB0520` says that the node or the gRPC stream does not know the prepared statement that the
+ * statement named, so the statement did not run. The driver prepares a lone statement again and
+ * sends it again on its own. It cannot do that for a statement of a pipeline, because the statements
+ * before it ran. The server does not end the transaction for this code, but a conditional commit
+ * after it does not commit. So to roll back and run the work again from `BEGIN` is safe.
+ */
+const RETRYABLE_CODES = new Set<string>([
+  'CADB0502',
+  'CADB0504',
+  'CADB0505',
+  CamusErrorCode.UnknownPreparedStatement,
+]);
 
 /**
  * Message fragments that name the same conditions on a server that reported them without a

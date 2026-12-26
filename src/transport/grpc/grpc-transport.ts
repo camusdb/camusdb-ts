@@ -314,9 +314,15 @@ export class GrpcTransport implements CamusTransport, CamusLoginClient {
    * Prepared executions follow the rules for a lone operation (see `executeBatched`). A
    * registration that is found stale before the write is dropped, and the pipeline is sent again,
    * prepared once more and then inline. A transaction that finishes on a rotated-out stream runs
-   * inline from the start. A stale handle that the server reports after the pipeline began
-   * (`CADB0520`) is a statement failure like any other, because the transaction it began is gone
-   * with it. The caller then retries from `BEGIN`, as for a conflict.
+   * inline from the start. Each prepared statement holds its registration until every operation of
+   * the attempt is answered, so a close that this client sends cannot remove a handle that a waiting
+   * statement still names. See `PreparedUse`.
+   *
+   * A stale handle that the server reports after the pipeline was written (`CADB0520`) is not sent
+   * again here: the statements before it ran in the transaction, and to send them again would apply
+   * them twice. It is a statement failure. The statement did not run, and the conditional commit
+   * after it does not commit. `isRetryable` is true for the code, so the caller rolls back and runs
+   * the work again from `BEGIN`, as for a conflict.
    */
   async executePipeline(request: TransportPipelineRequest): Promise<PipelineTransportResult> {
     await this.auth.getToken(request.signal);
@@ -340,7 +346,13 @@ export class GrpcTransport implements CamusTransport, CamusLoginClient {
           callSignal,
         );
 
-        const settled = await Promise.allSettled(batcher.enqueuePipeline(ops, slot, callSignal));
+        let settled: PromiseSettledResult<unknown>[];
+
+        try {
+          settled = await Promise.allSettled(batcher.enqueuePipeline(ops, slot, callSignal));
+        } finally {
+          releaseHolds(batcher, slot, entries);
+        }
 
         const reasons: unknown[] = settled.flatMap((outcome) =>
           outcome.status === 'rejected' ? [outcome.reason as unknown] : [],
@@ -361,6 +373,18 @@ export class GrpcTransport implements CamusTransport, CamusLoginClient {
           continue;
         }
 
+        // A handle that the server does not know is dropped, so that the next run of the statement
+        // registers it again. If it stayed, each replay of the work would name it and fail.
+        const first = request.start === undefined ? 0 : 1;
+
+        entries.forEach((entry, i) => {
+          const outcome = settled[first + i];
+
+          if (entry !== undefined && outcome?.status === 'rejected' && isStaleRegistration(outcome.reason)) {
+            batcher.invalidatePrepared(slot, request.database, request.statements[i]!.sql, entry);
+          }
+        });
+
         return this.assemblePipelineResult(request, settled, slot);
       }
     });
@@ -373,6 +397,9 @@ export class GrpcTransport implements CamusTransport, CamusLoginClient {
    * so that a stale one can be dropped. An entry is `undefined` for an inline statement. When a
    * registration cannot be had, that statement runs inline, as a lone one does: to prepare is an
    * optimization.
+   *
+   * Each entry in the result carries a hold, which the caller releases with `releaseHolds`. When this
+   * throws, it releases the holds that it took.
    */
   private async buildPipelineOps(
     batcher: GrpcBatcher,
@@ -381,8 +408,28 @@ export class GrpcTransport implements CamusTransport, CamusLoginClient {
     prepared: boolean,
     signal: AbortSignal | undefined,
   ): Promise<{ ops: PipelineOp[]; entries: (PreparedSlotEntry | undefined)[] }> {
-    const ops: PipelineOp[] = [];
     const entries: (PreparedSlotEntry | undefined)[] = [];
+
+    try {
+      const ops = await this.buildHeldPipelineOps(batcher, slot, request, prepared, entries, signal);
+
+      return { ops, entries };
+    } catch (error) {
+      releaseHolds(batcher, slot, entries);
+      throw error;
+    }
+  }
+
+  /** The body of `buildPipelineOps`. It appends one entry to `entries` for each statement. */
+  private async buildHeldPipelineOps(
+    batcher: GrpcBatcher,
+    slot: number,
+    request: TransportPipelineRequest,
+    prepared: boolean,
+    entries: (PreparedSlotEntry | undefined)[],
+    signal: AbortSignal | undefined,
+  ): Promise<PipelineOp[]> {
+    const ops: PipelineOp[] = [];
 
     if (request.start !== undefined) {
       ops.push({
@@ -413,7 +460,7 @@ export class GrpcTransport implements CamusTransport, CamusLoginClient {
 
       if (prepared && statement.prepared) {
         try {
-          entry = await batcher.ensurePrepared(slot, request.database, statement.sql, signal);
+          entry = await batcher.holdPrepared(slot, request.database, statement.sql, signal);
         } catch (error) {
           // It runs inline instead, as a lone statement does.
           if (!CamusError.is(error)) throw error;
@@ -443,7 +490,7 @@ export class GrpcTransport implements CamusTransport, CamusLoginClient {
       ops.push({ kind: GrpcBatchStatementKind.CommitIfOk, request: commit });
     }
 
-    return { ops, entries };
+    return ops;
   }
 
   /** Reads one answered pipeline, operation by operation, into the transport-neutral result. */
@@ -580,6 +627,9 @@ export class GrpcTransport implements CamusTransport, CamusLoginClient {
    * A registration that fails at all falls back to running the statement inline. An execution that
    * names a handle the server or the stream no longer has is retried exactly once, after the
    * registration is dropped and made again.
+   *
+   * The execution holds its registration until it is answered, so a close of that registration waits
+   * for it. See `PreparedUse`.
    */
   private async executeBatched<T>(
     batcher: GrpcBatcher,
@@ -604,9 +654,18 @@ export class GrpcTransport implements CamusTransport, CamusLoginClient {
       let wire: GrpcSqlRequest;
 
       try {
-        entry = await batcher.ensurePrepared(slot, request.database, request.sql, signal);
+        entry = await batcher.holdPrepared(slot, request.database, request.sql, signal);
+      } catch (error) {
+        if (!CamusError.is(error)) throw error;
+
+        return send(this.buildSqlRequest(request), slot, undefined);
+      }
+
+      try {
         wire = this.buildPreparedSqlRequest(request, entry);
       } catch (error) {
+        batcher.releasePrepared(slot, entry);
+
         if (!CamusError.is(error)) throw error;
 
         return send(this.buildSqlRequest(request), slot, undefined);
@@ -620,17 +679,16 @@ export class GrpcTransport implements CamusTransport, CamusLoginClient {
         batcher.invalidatePrepared(slot, request.database, request.sql, entry);
 
         if (attempt === 0) continue;
-
-        // Stale twice running: the stream this operation is bound for keeps differing from the one
-        // the registration is on, because a rotation landed between the check and the write. The
-        // refusal is raised before anything is written, so nothing ran, and to run inline is safe.
-        // Preparing is an optimization. It must never be the reason a statement fails.
-        if (error instanceof PreparedStatementStaleError) {
-          return send(this.buildSqlRequest(request), slot, undefined);
-        }
-
-        throw error;
+        if (!(error instanceof PreparedStatementStaleError)) throw error;
+      } finally {
+        batcher.releasePrepared(slot, entry);
       }
+
+      // Stale twice running: the stream this operation is bound for keeps differing from the one
+      // the registration is on, because a rotation landed between the check and the write. The
+      // refusal is raised before anything is written, so nothing ran, and to run inline is safe.
+      // Preparing is an optimization. It must never be the reason a statement fails.
+      return send(this.buildSqlRequest(request), slot, undefined);
     }
   }
 
@@ -1198,6 +1256,17 @@ export class GrpcTransport implements CamusTransport, CamusLoginClient {
     }
 
     this.channels.clear();
+  }
+}
+
+/** Releases the hold of each prepared statement of a pipeline attempt. See `PreparedUse`. */
+function releaseHolds(
+  batcher: GrpcBatcher,
+  slot: number,
+  entries: readonly (PreparedSlotEntry | undefined)[],
+): void {
+  for (const entry of entries) {
+    if (entry !== undefined) batcher.releasePrepared(slot, entry);
   }
 }
 

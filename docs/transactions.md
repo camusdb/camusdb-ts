@@ -69,7 +69,8 @@ await withRetry(async () => {
 - Use it only for work that is safe to run two times.
 - `client.transaction` already uses it.
 - The driver does not retry an autocommit statement without `withRetry`.
-- The retryable codes are `CADB0502`, `CADB0504`, and `CADB0505`.
+- The retryable codes are `CADB0502`, `CADB0504`, `CADB0505`, and `CADB0520`.
+- `CADB0520` means that the server did not know the [prepared statement](prepared-statements.md), so the statement did not run. The server does not end the transaction for this code. If you write your own retry loop, roll back before you run the work again. `client.transaction` does this for you.
 
 ## Unknown commit result
 

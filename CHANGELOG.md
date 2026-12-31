@@ -5,6 +5,18 @@ Every notable change to this package is written here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the version
 numbers follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.19.2] — 2026-12-31
+
+### Fixed
+
+- Over gRPC, the driver sends its causal token with the start of a transaction, alone or in a pipeline.
+  Before, only an autocommit statement carried it. So a read committed transaction, or a serializable
+  read-only one, could miss the last commit of the same client when it ran on a node whose clock was
+  behind. A serializable read-write transaction, the server default, reads the latest value and was not
+  affected. A server can now refuse the token at the start of a transaction, with the retryable
+  `CADB0504`. The driver then drops the token, and the retry succeeds. The .NET driver has the same fix
+  in 0.21.9 (2ca8dea).
+
 ## [0.19.1] — 2026-12-31
 
 ### Fixed

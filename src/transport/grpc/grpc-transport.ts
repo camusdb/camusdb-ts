@@ -164,8 +164,7 @@ export class GrpcTransport implements CamusTransport, CamusLoginClient {
     const batcher = await this.batcherFor(endpoint);
     const slot = batcher.reserveSlot();
 
-    // A start reuses the SQL request's database and concurrency fields; its `sql` is ignored.
-    const request: GrpcSqlRequest = { database, ...concurrencyFields(options) };
+    const request = this.buildStartRequest(database, options);
 
     return this.withDeadline(timeoutSeconds, signal, async (callSignal) => {
       const handle = await batcher.enqueueStart(request, slot, callSignal);
@@ -438,7 +437,7 @@ export class GrpcTransport implements CamusTransport, CamusLoginClient {
     if (request.start !== undefined) {
       ops.push({
         kind: GrpcBatchStatementKind.Start,
-        request: { database: request.database, ...concurrencyFields(request.start) },
+        request: this.buildStartRequest(request.database, request.start),
       });
     }
 
@@ -728,9 +727,7 @@ export class GrpcTransport implements CamusTransport, CamusLoginClient {
     if (hasTransaction(request)) {
       wire.txnHandle = this.buildHandle(request.txnIdPT, request.txnIdCounter);
     } else {
-      wire.causalTokenN = this.causalToken.n;
-      wire.causalTokenL = toWire(this.causalToken.l);
-      wire.causalTokenC = toWire(this.causalToken.c);
+      Object.assign(wire, this.tokenFields());
     }
 
     const reply = await this.unary<GrpcNonQueryReply>(
@@ -1148,9 +1145,7 @@ export class GrpcTransport implements CamusTransport, CamusLoginClient {
         Object.assign(wire, concurrencyFields(request.autocommitOptions));
       }
 
-      wire.causalTokenN = this.causalToken.n;
-      wire.causalTokenL = toWire(this.causalToken.l);
-      wire.causalTokenC = toWire(this.causalToken.c);
+      Object.assign(wire, this.tokenFields());
     }
 
     // Forwarded for a prepared and an inline request alike: negotiation is a property of the
@@ -1164,15 +1159,27 @@ export class GrpcTransport implements CamusTransport, CamusLoginClient {
   }
 
   /**
-   * A transaction handle carrying this session's latest observed token, so the statements of a
-   * resumed transaction keep their causal ordering. All three clock components must travel: the
-   * node dimension participates in equality and is the tie-breaker, so a token without it is a
-   * lossy copy.
+   * The request of a `START`, alone or at the head of a pipeline. It names the database, the
+   * concurrency options and the latest causal token of this transport. It has no SQL text.
+   *
+   * The token must travel here. A read committed transaction and a serializable read-only one read at a
+   * snapshot, and the token is the lowest snapshot they can get. Without it, a `SELECT` on a node whose
+   * clock is behind can miss the last commit of this client. The statements of the transaction cannot
+   * supply it later: the server does not read the token of a transaction handle.
+   *
+   * A serializable read-write transaction reads the latest value and does not need the token. It gets
+   * one too: the server can supply the level, and `SET TRANSACTION` can change it after the `START`.
    */
-  private buildHandle(txnIdPT: bigint, txnIdCounter: number): GrpcTxnHandle {
+  private buildStartRequest(database: string, options: CamusTransactionOptions): GrpcSqlRequest {
+    return { database, ...concurrencyFields(options), ...this.tokenFields() };
+  }
+
+  /**
+   * The latest causal token, as the fields of a request. All three components must travel: the node
+   * dimension participates in equality and is the tie-breaker, so a token without it is a lossy copy.
+   */
+  private tokenFields(): Required<CausalTokenFields> {
     return {
-      txnIdPt: toWire(txnIdPT),
-      txnIdCounter,
       causalTokenN: this.causalToken.n,
       causalTokenL: toWire(this.causalToken.l),
       causalTokenC: toWire(this.causalToken.c),
@@ -1180,9 +1187,17 @@ export class GrpcTransport implements CamusTransport, CamusLoginClient {
   }
 
   /**
+   * A transaction handle. The server reads only its identity: a transaction takes its causal token when
+   * it starts. See `buildStartRequest`.
+   */
+  private buildHandle(txnIdPT: bigint, txnIdCounter: number): GrpcTxnHandle {
+    return { txnIdPt: toWire(txnIdPT), txnIdCounter, ...this.tokenFields() };
+  }
+
+  /**
    * Merges a reply's token, keeping the clock maximum — physical component first, then the logical
    * counter, then the node id — so the token this session threads advances whatever order replies
-   * arrive in. The node id is the tie-breaker `buildHandle` documents, so it decides a merge that
+   * arrive in. The node id is the tie-breaker `tokenFields` documents, so it decides a merge that
    * the first two components leave equal.
    */
   private observeToken(token: BatchCausalToken): void {
@@ -1206,11 +1221,12 @@ export class GrpcTransport implements CamusTransport, CamusLoginClient {
    *
    * A server refuses a token more than 5 s ahead of its clock. One commit with a timestamp far in the
    * future gives such a token. `observeToken` keeps the maximum, so the tokens of later replies do not
-   * replace it, and every autocommit query of this transport would fail until real time comes near it.
-   * After the drop, the next request carries no token, and the next reply gives a new one.
+   * replace it. Every autocommit query and every transaction start of this transport would then fail
+   * until real time comes near it. After the drop, the next request carries no token, and the next reply
+   * gives a new one.
    *
-   * The cost: until that reply, a query can miss an earlier commit of this client that another node
-   * made.
+   * The cost: until that reply, a query or a new transaction can miss an earlier commit of this client
+   * that another node made.
    *
    * A stored token at or above `sent` is as far ahead or further, so it is dropped too. A lower one
    * arrived after an earlier drop, and stays: requests that were in flight with the refused token fail

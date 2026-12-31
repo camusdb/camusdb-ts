@@ -35,6 +35,7 @@ const client = new CamusClient({
 
 - **Streams.** For each endpoint, the driver keeps `channelPoolSize` long-lived streams open (default 8). Many statements and transactions share them. The statements of one transaction go on one stream, in order.
 - **Read your own writes.** Each reply carries an HLC time stamp. The driver sends the largest one back with each request. So a read sees the earlier writes of the same client, on any node.
+- **A refused time stamp.** A node refuses a time stamp more than 5 seconds ahead of its clock. This occurs after a commit on a node whose clock is too fast. The query fails with the retryable `CADB0504`, and the driver drops the time stamp, so a retry succeeds. After that, and until the next reply, a query can miss an earlier write of the same client on another node.
 - **Frames.** Statements that you start together, such as with one `Promise.all`, go as one stream message, called a frame. A frame never waits for more statements. Set `requestFrames: false` to turn frames off. A server that does not support frames never gets one.
 - **Coalescing.** Off by default. With `coalescingDelayMs` above 0, the driver waits that many milliseconds after it sends 2 or more statements, but fewer than `coalescingThreshold`. More statements collect during the wait, so the next frame is fuller.
 - **Pipelines.** A [pipeline](transactions.md#pipelines) sends a whole transaction as one frame. This needs a server with frame contract version 2.

@@ -35,6 +35,21 @@ export interface BatchCausalToken {
 
 export const EMPTY_CAUSAL_TOKEN: BatchCausalToken = Object.freeze({ n: 0, l: 0n, c: 0n });
 
+/** The fields of a request that carry the causal token for its own execution. */
+export type CausalTokenFields = Pick<GrpcSqlRequest, 'causalTokenN' | 'causalTokenL' | 'causalTokenC'>;
+
+/**
+ * The token that a request carries for its own execution, or `undefined` when it carries none. A
+ * statement of an open transaction carries none here: the server does not read the token of a
+ * transaction handle.
+ */
+export function sentTokenOf(request: CausalTokenFields): BatchCausalToken | undefined {
+  const l = fromWire(request.causalTokenL);
+  const c = fromWire(request.causalTokenC);
+
+  return l === 0n && c === 0n ? undefined : { n: request.causalTokenN ?? 0, l, c };
+}
+
 /**
  * The result of a batched commit or conditional commit: the causal token, and the commit timestamp
  * of the transaction. The commit timestamp is `undefined` when the transaction wrote nothing, and
@@ -213,6 +228,9 @@ interface PendingOp {
    * answered.
    */
   readonly transaction: string | undefined;
+
+  /** The causal token of the request, kept to say which token a refusal is about. */
+  readonly sentToken: BatchCausalToken | undefined;
 
   /**
    * For an operation of a pipeline that names its start instead of a handle: that start. Its
@@ -393,6 +411,14 @@ export class GrpcBatcher {
    */
   private readonly credentialStamp: (() => unknown) | undefined;
 
+  /**
+   * Gets each error that a server answers an operation with, and the causal token that the operation
+   * carried. It runs before the operation fails, so its effect is in place when the caller sees the
+   * error and sends a retry. It must not throw.
+   */
+  private readonly onServerError:
+    ((sent: BatchCausalToken | undefined, error: CamusError) => void) | undefined;
+
   private readonly slots: Slot[];
 
   private readonly pending = new Map<number, PendingOp>();
@@ -422,10 +448,12 @@ export class GrpcBatcher {
     options: GrpcBatchOptions,
     streamFactory: (id: number) => BatchStream,
     credentialStamp?: () => unknown,
+    onServerError?: (sent: BatchCausalToken | undefined, error: CamusError) => void,
   ) {
     this.options = options;
     this.streamFactory = streamFactory;
     this.credentialStamp = credentialStamp;
+    this.onServerError = onServerError;
 
     const poolSize = Math.max(1, options.channelPoolSize);
     this.slots = new Array<Slot>(poolSize);
@@ -562,6 +590,7 @@ export class GrpcBatcher {
             requestId,
             kind: source.kind,
             transaction: handleKey(source.request.txnHandle),
+            sentToken: sentTokenOf(source.request),
             settled: false,
             transportId: 0,
             lease: undefined,
@@ -814,6 +843,7 @@ export class GrpcBatcher {
         requestId,
         kind,
         transaction: handleKey(request.txnHandle),
+        sentToken: sentTokenOf(request),
         settled: false,
         transportId: 0,
         lease: undefined,
@@ -1434,9 +1464,13 @@ export class GrpcBatcher {
         this.complete(op, undefined);
         return;
 
-      case 'error':
-        this.fault(op, new CamusError(response.error!.code, sanitizeErrorText(response.error!.message)));
+      case 'error': {
+        const error = new CamusError(response.error!.code, sanitizeErrorText(response.error!.message));
+
+        this.onServerError?.(op.sentToken, error);
+        this.fault(op, error);
         return;
+      }
 
       default:
         return;

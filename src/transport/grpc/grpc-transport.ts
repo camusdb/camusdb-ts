@@ -54,6 +54,7 @@ import type {
   BatchNonQueryResult,
   BatchQueryResult,
   BatchStream,
+  CausalTokenFields,
   PipelineOp,
   PreparedSlotEntry,
 } from './batcher.js';
@@ -62,6 +63,7 @@ import {
   GrpcBatcher,
   PipelineUnsupportedError,
   PreparedStatementStaleError,
+  sentTokenOf,
 } from './batcher.js';
 import { buildResultSet, encodeValue, fromWire, toWire } from './codec.js';
 import { indicatesEndpointDown, isEndpointUnreachable } from './endpoint-health.js';
@@ -119,6 +121,7 @@ interface ChannelEntry {
  * The transport also carries the session's causal token. Every reply reports a hybrid-logical-clock
  * instant, the transport keeps the greatest one it has seen, and every request carries it back. That
  * is what makes a read see this session's own earlier writes even when it lands on a different node.
+ * A token that a server refuses is dropped. See `forgetRefusedToken`.
  */
 export class GrpcTransport implements CamusTransport, CamusLoginClient {
   readonly protocol = CamusProtocol.Grpc;
@@ -258,18 +261,19 @@ export class GrpcTransport implements CamusTransport, CamusLoginClient {
   async executeQueryStream(request: TransportSqlRequest): Promise<CamusRowSource> {
     const token = await this.auth.getToken(request.signal);
     const entry = await this.entryFor(request.endpoint);
+    const wire = this.buildSqlRequest(request);
 
     const call = (
       entry.sql.executeQuery as (
         request: GrpcSqlRequest,
         metadata: GrpcMetadata,
       ) => GrpcServerStreamCall<GrpcQueryStreamMessage>
-    ).call(entry.sql, this.buildSqlRequest(request), this.buildMetadata(token));
+    ).call(entry.sql, wire, this.buildMetadata(token));
 
     return GrpcStreamRowSource.create(call, {
       timeoutSeconds: request.timeoutSeconds,
       signal: request.signal,
-      translate: (error) => this.translate(request.endpoint, error),
+      translate: (error) => this.translate(request.endpoint, error, wire),
       observeTrailers: (trailers) => this.observeTrailerToken(trailers),
     });
   }
@@ -941,6 +945,7 @@ export class GrpcTransport implements CamusTransport, CamusLoginClient {
       this.batchOptions,
       (id) => this.createBatchStream(id, entry.sql, endpoint),
       () => this.auth.currentToken,
+      (sent, error) => this.forgetRefusedToken(sent, error),
     );
 
     return entry.batcher;
@@ -1026,7 +1031,7 @@ export class GrpcTransport implements CamusTransport, CamusLoginClient {
     endpoint: string,
     service: 'sql' | 'auth' | 'rows',
     method: string,
-    request: unknown,
+    request: object,
     timeoutSeconds: number,
     signal: AbortSignal | undefined,
     token?: string | null,
@@ -1056,7 +1061,7 @@ export class GrpcTransport implements CamusTransport, CamusLoginClient {
         signal?.removeEventListener('abort', onAbort);
 
         if (error !== null && error !== undefined) {
-          reject(this.translate(endpoint, error));
+          reject(this.translate(endpoint, error, request));
           return;
         }
 
@@ -1080,11 +1085,17 @@ export class GrpcTransport implements CamusTransport, CamusLoginClient {
   }
 
   /**
-   * Translates a gRPC failure on `endpoint`, and sets the endpoint aside first when the failure
-   * says the node stopped answering.
+   * Translates the gRPC failure of `request` on `endpoint`, and sets the endpoint aside first when the
+   * failure says the node stopped answering. It also drops the stored causal token when the server
+   * refused the one that `request` carried. A batched operation does not come here: its error is in
+   * band, and the batcher reports it to `forgetRefusedToken`.
    */
-  private translate(endpoint: string, error: GrpcStatusError): CamusError {
-    return translateGrpcFailure(this.pool, endpoint, error);
+  private translate(endpoint: string, error: GrpcStatusError, request: CausalTokenFields): CamusError {
+    const failure = translateGrpcFailure(this.pool, endpoint, error);
+
+    this.forgetRefusedToken(sentTokenOf(request), failure);
+
+    return failure;
   }
 
   /**
@@ -1190,6 +1201,32 @@ export class GrpcTransport implements CamusTransport, CamusLoginClient {
   }
 
   /**
+   * Drops the stored token when `failure` says that the server refused `sent`, the token of the failed
+   * request.
+   *
+   * A server refuses a token more than 5 s ahead of its clock. One commit with a timestamp far in the
+   * future gives such a token. `observeToken` keeps the maximum, so the tokens of later replies do not
+   * replace it, and every autocommit query of this transport would fail until real time comes near it.
+   * After the drop, the next request carries no token, and the next reply gives a new one.
+   *
+   * The cost: until that reply, a query can miss an earlier commit of this client that another node
+   * made.
+   *
+   * A stored token at or above `sent` is as far ahead or further, so it is dropped too. A lower one
+   * arrived after an earlier drop, and stays: requests that were in flight with the refused token fail
+   * after the first of them dropped it.
+   */
+  private forgetRefusedToken(sent: BatchCausalToken | undefined, failure: CamusError): void {
+    if (sent === undefined || !isTokenRefusal(failure)) return;
+
+    const current = this.causalToken;
+
+    if (current.l < sent.l || (current.l === sent.l && current.c < sent.c)) return;
+
+    this.causalToken = EMPTY_CAUSAL_TOKEN;
+  }
+
+  /**
    * Merges the causal token an autocommit `ExecuteQuery` leaves in its trailers. A statement in an
    * explicit transaction leaves none, and an absent or malformed token changes nothing.
    */
@@ -1275,6 +1312,17 @@ function isStaleRegistration(error: unknown): boolean {
     error instanceof PreparedStatementStaleError ||
     (CamusError.is(error) && error.code === CamusErrorCode.UnknownPreparedStatement)
   );
+}
+
+/**
+ * True when the server refused the causal token of a request. The code is not enough: `CADB0504` has
+ * many causes, such as a lock wait or a leader change, and to drop the token for one of those would
+ * lose read-your-writes for no reason. The server starts the message of a refused token with these
+ * words, and its protocol document promises them. The decision to retry still comes from the code
+ * alone.
+ */
+function isTokenRefusal(failure: CamusError): boolean {
+  return failure.code === 'CADB0504' && failure.message.startsWith('The causal token ');
 }
 
 function isInteger(text: string | undefined): text is string {

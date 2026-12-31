@@ -175,4 +175,4 @@ For the full rules, see [Commit timestamp](https://github.com/camusdb/camusdb/bl
 
 To put the requests of one client session in order across processes, make each request write the same row, for example a row that holds the last request number of the session. The first rule then orders the commits.
 
-The commit timestamp is not the causal token. The causal token is a later reading of the server clock that the driver sends on later requests, so that they see the commit. It does not give the order of commits.
+The commit timestamp is not the causal token. The causal token is a later reading of the server clock that the driver sends on later requests, so that they see the commit. It does not give the order of commits. When a server refuses the token, the driver drops it. See [How gRPC works](transport.md#how-grpc-works).

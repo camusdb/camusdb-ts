@@ -5,6 +5,17 @@ Every notable change to this package is written here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the version
 numbers follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.19.1] — 2026-12-31
+
+### Fixed
+
+- Over gRPC, the driver drops a causal token that a server refused. A server refuses a token more than 5
+  seconds ahead of its clock, with `CADB0504`. The driver kept such a token, because it keeps the highest
+  one, and sent it with each query. So after one commit with a timestamp far in the future, each
+  autocommit query of the process failed until real time came near that timestamp. Now one query fails,
+  and its retry succeeds. After the drop, and until the next reply, a query can miss an earlier write of
+  the same client on another node. The .NET driver has the same fix in 0.21.8 (d6e75a9).
+
 ## [0.19.0] — 2026-12-26
 
 ### Added
